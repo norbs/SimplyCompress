@@ -26,6 +26,21 @@ SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "simplyconvert
 DEFAULT_SRC = os.path.expanduser("~/Musique")
 DEFAULT_OUT = os.path.expanduser("~/Musique_ogg")
 
+def follow_out_dir(old_src: str, new_src: str, current_out: str) -> str:
+    """Dossier de sortie à utiliser quand la source change.
+
+    Il suit la source tant qu'il n'a pas été choisi autrement : au démarrage il
+    vaut « <source>_ogg », donc il est encore égal à « <ancienne source>_ogg ».
+    Dès qu'un chemin différent a été tapé ou choisi dans Parcourir, il ne bouge
+    plus (l'utilisateur a exprimé un choix qu'on n'écrase pas).
+    """
+    current = current_out.strip().rstrip("/")
+    auto = old_src.strip().rstrip("/") + "_ogg"
+    if not current or current == auto:
+        return new_src.rstrip("/") + "_ogg"
+    return current_out
+
+
 BG = "#0D1220"        # SimplyPlay navy
 PANEL = "#151D33"
 TEXT = "#E8EEFA"
@@ -175,6 +190,14 @@ class App(tk.Tk):
         self.pumper = ApplyLog(self.log_widget, self.q)
         self.log_widget.after(120, self.pumper.pump)
 
+        # Le dossier de sortie suit la source quel que soit le moyen de la
+        # changer : frappe dans le champ, collage, ou dialogue « Parcourir… ».
+        # Une trace sur la variable couvre les trois cas — un rappel dans
+        # pick_src ne voyait que le bouton, d'où le dossier de sortie qui ne
+        # suivait pas quand la source était tapée à la main.
+        self._last_src = self.src_var.get().strip()
+        self.src_var.trace_add("write", self._on_src_changed)
+
         # Keep the engine's dependency check where the user can see it.
         if not self.check_engine():
             self.apply_btn.configure(state="disabled")
@@ -196,12 +219,22 @@ class App(tk.Tk):
             return False
         return True
 
+    def _on_src_changed(self, *_):
+        """La source vient de changer : faire suivre le dossier de sortie."""
+        new = self.src_var.get().strip()
+        old = self._last_src
+        if new == old:
+            return
+        target = follow_out_dir(old, new, self.out_var.get())
+        if target != self.out_var.get():
+            self.out_var.set(target)
+        self._last_src = new
+
     def pick_src(self):
         d = filedialog.askdirectory(title="Dossier source (musique)")
         if d:
+            # La trace sur src_var met le dossier de sortie à jour.
             self.src_var.set(d)
-            if not self.out_var.get():
-                self.out_var.set(os.path.join(d + "_ogg"))
 
     def pick_out(self):
         d = filedialog.askdirectory(title="Dossier de sortie (copies Ogg)")

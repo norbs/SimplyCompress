@@ -24,6 +24,13 @@ python simplyconvert_gui.py       # Windows
 
 or launch `run_gui.sh` (Linux/macOS) / `run_gui.bat` (Windows).
 
+Sous Linux, `run_gui.sh` rend la main immédiatement : l'application part dans
+une unité systemd transitoire (`systemd-run --user`), donc la fermeture du
+terminal — y compris celui que le gestionnaire de fichiers ouvre quand on
+double-clique le script — ne l'arrête pas. Sorties et erreurs vont alors dans
+`journalctl --user --grep SimplyConvert`. Sans systemd, le script relance au
+premier plan.
+
 One window: source folder, output folder, mode, bitrate, auto-volume,
 dry-run — and an **APPLIQUER** button with a live log.
 

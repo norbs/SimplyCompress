@@ -15,11 +15,20 @@ Consigne de développement : compresser les fichiers **sans consommer beaucoup d
 ressources**. Elle est déjà écrite dans le code des deux côtés et ce contrat la reprend
 telle quelle :
 
-- Linux : `simplyconvert.py:424` — `os.nice(10)  # low priority, like the app's
-  MIN_PRIORITY engine` ;
+- Linux : le moteur **ne baisse plus sa priorité par défaut**. Le GUI démarre avec
+  « Vitesse maximale » cochée (`--fast`), donc sans priorité basse : `os.nice(10)  #
+  low priority, like the app's MIN_PRIORITY engine` (`simplyconvert.py:686`) ne
+  s'applique que si la case est décochée. La rédaction précédente de cette section
+  citait cette priorité basse comme une obligation — elle ne l'est plus (décision 5,
+  §12) ;
 - Android : `CompressionFlow.kt:358` — « OS-level low priority so playback and the UI
   always win the CPU », et `README.md` — exécution « at low priority » en arrière-plan,
   pause automatique entre deux fichiers dès que le battery saver se déclenche (« zero CPU »).
+
+L'asymétrie entre les deux côtés est assumée : Android garde sa priorité basse (le
+téléphone sert aussi à lire et à afficher), Linux encode à pleine vitesse sauf demande
+contraire. Ce que §1 protège réellement, c'est **aucun décodage, encodage ou écriture
+en plus** — pas la priorité du processus.
 
 Elle prime sur toute règle de parité. En conséquence, sont **interdits** :
 
@@ -285,3 +294,10 @@ cette liste d'exclusion pour ne pas signaler d'écart non contractuel.
 4. ✅ **Casse des clés** — **validée : minuscules** (§8.1). Alternative écartée : majuscules,
    où Android dépendrait de la normalisation de vorbis-java et où toute comparaison
    textuelle brute devrait normaliser.
+5. ✅ **Priorité basse sous Linux** — **validée : désactivée par défaut** (« Vitesse
+   maximale » cochée dans le GUI, `--fast`, donc pas d'`os.nice(10)`). §1 ne l'exige
+   donc plus : ce qu'elle exige reste l'absence de travail supplémentaire (passe de
+   décodage, ré-encodage, réécriture, réseau). Android conserve sa priorité basse :
+   l'écart est assumé et sort du périmètre de parité (§1). Alternative écartée :
+   garder `os.nice(10)` par défaut, ce qui ralentit une conversion lancée explicitement
+   par l'utilisateur.
