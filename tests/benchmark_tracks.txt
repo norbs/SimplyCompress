@@ -1,0 +1,35 @@
+# Jeu de référence des campagnes de mesure Ogg/Opus (voir BENCHMARK_30.md).
+# 30 titres, un par dossier d'artiste, chemins relatifs à la racine de la
+# bibliothèque (--root, par défaut /home/norbert/Musique).
+# Sélection déterministe, graine 7 : la même liste sert à chaque campagne,
+# sinon les chiffres ne sont pas comparables d'une fois sur l'autre.
+Madonna/Music/Madonna - 01 - Music.flac
+Tracy Chapman/Collection/Tracy Chapman - 01 - Fast Car.flac
+Paula Abdul/Forever Your Girl/07-Straight Up.mp3
+Simon and Garfunkel/The Concert In Central Park/01-Mrs. Robinson.mp3
+A-Ha/Hunting High and Low/a‐ha - 01 - Take On Me.flac
+Michel Delpech/Michel Delpech/Michel Delpech - 01 - Le Loir et Cher.flac
+Kim Wilde/The Singles Collection 1981–1993/Kim Wilde - 01 - Kids in America.flac
+Kate Bush/The Whole Story/Kate Bush - 01 - Wuthering Heights (new vocal).flac
+David Bowie/Changesbowie/01-Space Oddity.mp3
+Serge Gainsbourg/Master Serie, Volume 2/01-No Comment.mp3
+Daft Punk/Discovery/Daft Punk - 01 - One More Time.flac
+Michael Jackson/The French Fans Selection/01 - Billie Jean.mp3
+Calogero/Au milieu des autres/Calogero - 01 - Devant toi.flac
+M/En tête à tête/01 - Mon ego.mp3
+Vanessa Paradis/Divinidylle/Vanessa Paradis - 01 - Divine Idylle.flac
+Jacques Dutronc/Les Grands Succès/Jacques Dutronc - 01 - Et moi, et moi, et moi.flac
+Grand Corps Malade/3ème Temps/01-1er janvier 2010.mp3
+Depeche Mode/101 [CD 02]/01-Black Celebration.mp3
+Michel Sardou/Best Of/01 - Les Lacs du Connemara.flac
+Renaud/Hexagone/01 - Hexagone.flac
+Alain Bashung/Bashung/Alain Bashung - 01 - Gaby, oh Gaby.flac
+Michel Berger/Starmania (live intégral - version originale)/CD2/Daniel Balavoine - 07 - Trio de la jalousie.flac
+Adele/21/Adele - 01 - Rolling in the Deep.flac
+Tori Amos/Under the Pink/Tori Amos - 01 - Pretty Good Year.flac
+papa/Celine Dion - Hymne a lamour Live aux Jeux Olympiques de Paris 2.mp3
+France Gall/Les Raretés/01. France Gall & Michel Berger - A Qui Donner Ce Que J'Ai.flac
+Barry White/Gold The Very Best Of CD 2/01-My Sweet Summer Suite.mp3
+The Cranberries/The Cranberries - Stars - The Best of 1992 - 2002/01-Dreams.mp3
+INXS/Kick/02-New Sensation.mp3
+Supertramp/The Very Best of Supertramp/Supertramp - 01 - School.flac

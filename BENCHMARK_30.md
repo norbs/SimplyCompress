@@ -115,6 +115,11 @@ SNR est haut et la distance basse, plus la sortie est proche de la source.
 
 ## Reproduire les mesures
 
+Les mesures sont automatisées : `python3 tests/bench_opus.py` rejoue les trois
+chaînes sur les 30 titres de `tests/benchmark_tracks.txt` et affiche les mêmes
+moyennes (débit du flux audio seul, SNR, distance spectrale). Les commandes
+brutes équivalentes :
+
 ```bash
 # ffmpeg + libopus (réglage du projet)
 ffmpeg -i "$SRC" -map 0:a:0 -map_metadata -1 -vn \
