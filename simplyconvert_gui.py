@@ -107,6 +107,22 @@ def last_file_from(line: str) -> str:
     return rest
 
 
+def pending_note(items: list) -> str:
+    """« 3 copies aux métadonnées incomplètes — reprise prévue dans 1 h »."""
+    items = [item for item in items or [] if isinstance(item, dict)]
+    if not items:
+        return ""
+    count = len(items)
+    plural = "s" if count > 1 else ""
+    due = [int(item.get("next_try") or 0) for item in items]
+    due = [stamp for stamp in due if stamp > 0]
+    prefix = f"{count} copie{plural} aux métadonnées incomplètes"
+    if not due:
+        return f"{prefix} — reprise prévue"
+    wait = max(0.0, min(due) - time.time())
+    return f"{prefix} — reprise prévue dans {human_duration(wait)}"
+
+
 def heartbeat_text(name: str, elapsed: float, tick: int) -> str:
     """Ligne « en cours » : l'icône alterne à chaque appel (preuve de vie)."""
     icon = "⏳" if tick % 2 else "⌛"
@@ -281,6 +297,7 @@ class App(tk.Tk):
         self.report_path = default_report_path()
         self.t_start = time.monotonic()
         self._failures: list = []
+        self.meta_pending: list = []
 
         pad = {"padx": 12, "pady": 6}
         frm = tk.Frame(self, bg=BG)
@@ -715,30 +732,44 @@ class App(tk.Tk):
         except OSError as e:
             self.q.put(f"— ouverture impossible : {e} —")
 
-    def _read_failures(self) -> list:
-        """Échecs du dernier passage, lus dans le rapport du moteur.
+    def _read_report_list(self, key: str) -> list:
+        """Liste d'objets d'une clé du rapport du moteur.
 
         Rapport absent, illisible ou d'un autre format : liste vide, jamais
-        d'exception (le panneau d'échecs ne doit pas casser la fenêtre).
+        d'exception (le panneau ne doit pas casser la fenêtre).
         """
         try:
             with open(self.report_path, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError):
             return []
-        items = data.get("failures") if isinstance(data, dict) else None
+        items = data.get(key) if isinstance(data, dict) else None
         return [item for item in items or [] if isinstance(item, dict)]
 
+    def _read_failures(self) -> list:
+        return self._read_report_list("failures")
+
+    def _read_meta_pending(self) -> list:
+        return self._read_report_list("meta_pending")
+
     def _show_failures(self):
-        """Met à jour le panneau d'échecs à partir du rapport."""
+        """Échecs et métadonnées incomplètes, lus dans le rapport du moteur."""
         self._failures = self._read_failures()
+        self.meta_pending = self._read_meta_pending()
+        notes = []
         if self._failures:
+            notes.append(f"{len(self._failures)} échec(s) — voir le journal")
+        pending = pending_note(self.meta_pending)
+        if pending:
+            notes.append(pending)
+        try:
             self.fail_lbl.configure(
-                text=f"{len(self._failures)} échec(s) — voir le journal")
-            self.retry_btn.configure(state="normal")
-        else:
-            self.fail_lbl.configure(text="")
-            self.retry_btn.configure(state="disabled")
+                text=" · ".join(notes),
+                fg="#FF8A80" if self._failures else "#FFC857")
+            self.retry_btn.configure(
+                state="normal" if self._failures else "disabled")
+        except tk.TclError:
+            pass        # fenêtre déjà fermée
 
     def retry_failures(self):
         """Relance seulement les fichiers listés en échec dans le rapport."""

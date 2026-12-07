@@ -657,6 +657,16 @@ def meta_retry_due(record: dict, now=None) -> bool:
     return float(record.get("meta_next_try") or 0) <= current
 
 
+def meta_pending_entry(name: str, entry: dict):
+    """Ligne de rapport pour une copie à qui il manque encore des champs."""
+    pending = missing_fields(entry)
+    if not pending:
+        return None
+    return {"output": name, "fields": pending,
+            "next_try": int(entry.get("meta_next_try") or 0),
+            "attempts": int(entry.get("meta_attempts") or 0)}
+
+
 def mark_meta_retry(record: dict) -> dict:
     """Après une reprise : champs encore manquants et prochain rendez-vous."""
     record["pending"] = missing_fields(record)
@@ -1481,6 +1491,7 @@ class HostBreaker:
         self.cooldown = cooldown
         self.fails: dict = {}
         self.open_until: dict = {}
+        self.opened: dict = {}      # hôte -> nombre de coupures (pour le rapport)
 
     def allow(self, host: str) -> bool:
         until = self.open_until.get(host)
@@ -1501,11 +1512,30 @@ class HostBreaker:
         fails = self.fails.get(host, 0) + 1
         if fails >= self.threshold:
             self.open_until[host] = time.monotonic() + self.cooldown
+            self.opened[host] = self.opened.get(host, 0) + 1
             fails = 0
         self.fails[host] = fails
 
 
 BREAKER = HostBreaker()
+
+
+class NetStats:
+    """Compteurs de la couche réseau, repris dans le rapport de fin."""
+
+    def __init__(self):
+        self.requests = 0       # requêtes HTTP effectivement émises
+        self.retries = 0        # essais supplémentaires après un 503/réseau
+
+    def reset(self) -> None:
+        self.requests = 0
+        self.retries = 0
+
+    def snapshot(self) -> dict:
+        return {"requests": self.requests, "retries": self.retries}
+
+
+NET = NetStats()
 
 
 def _request(url: str, *, data=None, headers=None, timeout=20) -> tuple:
@@ -1527,6 +1557,7 @@ def _request(url: str, *, data=None, headers=None, timeout=20) -> tuple:
         if not BREAKER.allow(host):
             raise CircuitOpen(f"{host} indisponible (disjoncteur ouvert)")
         req = urllib.request.Request(url, data=data, headers=merged)
+        NET.requests += 1
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
@@ -1555,6 +1586,7 @@ def _request(url: str, *, data=None, headers=None, timeout=20) -> tuple:
             if attempt == RETRY_ATTEMPTS:
                 raise
             wait = delay
+        NET.retries += 1                                    # un essai de plus
         wait = min(wait, RETRY_MAX_DELAY_SEC)
         wait += random.uniform(0, wait / 2)                 # jitter
         wait = min(wait, max(RETRY_BUDGET_SEC - spent, 0.0))
@@ -1966,6 +1998,8 @@ def cmd_identify(args, compress_result=None):
         return
 
     fpcalc = find_fpcalc()
+    NET.reset()
+    BREAKER.opened.clear()
     lookup_cache = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
     swept = lookup_cache.sweep()
     if swept:
@@ -1976,6 +2010,7 @@ def cmd_identify(args, compress_result=None):
 
     ok = no_match = failed = cached_hits = 0
     failures: list = []
+    meta_pending: list = []
     for i, path in enumerate(pending, 1):
         name = os.path.relpath(path, out_root)
         probe = ffprobe_json(path)
@@ -2124,6 +2159,9 @@ def cmd_identify(args, compress_result=None):
         # caduque au run suivant et les champs manquants repartent pour une
         # empreinte et une requête AcoustID au lieu d'une simple reprise.
         lookup_cache.put(path, entry, drop_key=cache_key)
+        pending_item = meta_pending_entry(name, entry)
+        if pending_item:
+            meta_pending.append(pending_item)
         log(f"      « {title} » — {artist}" + (f" — {album} ({year})" if album else "")
             + (f" — {genre}" if genre else "")
             + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
@@ -2145,8 +2183,12 @@ def cmd_identify(args, compress_result=None):
                        "elapsed_s": round(elapsed_id, 1),
                        "summary": {"tagged": ok, "no_match": no_match,
                                    "failed": failed, "cached": cached_hits,
-                                   "already_tagged": already_tagged},
-                       "failures": failures}}
+                                   "already_tagged": already_tagged,
+                                   "meta_pending": len(meta_pending)},
+                       "failures": failures,
+                       "meta_pending": meta_pending,
+                       "network": {**NET.snapshot(),
+                                   "breakers_opened": dict(BREAKER.opened)}}}
 
 
 # ----------------------------------------------------------------------------
@@ -2211,6 +2253,8 @@ def main():
             report = res.get("report") or {"output": extra.get("output")}
             report.setdefault("failures", []).extend(extra.get("failures") or [])
             report["identification"] = extra.get("summary") or {}
+            report["meta_pending"] = extra.get("meta_pending") or []
+            report["network"] = extra.get("network") or {}
             res["report"] = report
 
     # Rapport unique, écrit une fois que toutes les étapes ont parlé.

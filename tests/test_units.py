@@ -533,6 +533,7 @@ def fast_retries(monkeypatch):
     monkeypatch.setattr(sc, "RETRY_BUDGET_SEC", 0.0)
     monkeypatch.setattr(sc, "MB_RATE_LIMIT_SEC", 0.0)
     monkeypatch.setattr(sc, "BREAKER", sc.HostBreaker())
+    monkeypatch.setattr(sc, "NET", sc.NetStats())
 
 
 def test_http_get_json_retries_503_then_succeeds(flaky_server, fast_retries):
@@ -540,14 +541,17 @@ def test_http_get_json_retries_503_then_succeeds(flaky_server, fast_retries):
     url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc?fmt=json"
     assert sc.http_get_json(url) == {"ok": True}
     assert handler.calls == 3                 # 503, 503, puis 200
+    assert sc.NET.requests == 3 and sc.NET.retries == 2
 
 
 def test_breaker_stops_hammering_an_unavailable_host(flaky_server, fast_retries):
     srv, handler = flaky_server(fail_times=10 ** 6)
-    url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc"
+    host = f"127.0.0.1:{srv.server_port}"
+    url = f"http://{host}/ws/2/release-group/abc"
     with pytest.raises(OSError):
         sc.http_get_json(url)
     assert handler.calls == sc.RETRY_ATTEMPTS     # tout le cycle a échoué
+    assert sc.BREAKER.opened[host] == 1           # une coupure, comptée
     with pytest.raises(sc.CircuitOpen):           # hôte coupé
         sc.http_get_json(url)
     assert handler.calls == sc.RETRY_ATTEMPTS     # plus aucune requête émise
@@ -766,6 +770,26 @@ def test_missing_output_is_a_clear_error(tmp_path, monkeypatch, command):
         sc.main()
     assert isinstance(exc.value.code, str)      # message, pas un code de succès
     assert command in exc.value.code and "-o/--output" in exc.value.code
+
+
+def test_meta_pending_entry_lists_what_is_missing():
+    entry = {"year": "1985", "genre": "", "meta_attempts": 2,
+             "meta_next_try": 1_700_000_000}
+    assert sc.meta_pending_entry("A/x.ogg", entry) == {
+        "output": "A/x.ogg", "fields": ["genre"],
+        "next_try": 1_700_000_000, "attempts": 2}
+    assert sc.meta_pending_entry("A/x.ogg", {"year": "1", "genre": "pop"}) \
+        is None
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_pending_note_says_when_the_retry_is_planned():
+    item = {"output": "x.ogg", "fields": ["genre"],
+            "next_try": int(time.time()) + 3600}
+    note = gui.pending_note([item])
+    assert "métadonnées incomplètes" in note and "1 h" in note
+    assert gui.pending_note([]) == ""
+    assert "reprise prévue" in gui.pending_note([{"next_try": 0}])
 
 
 def test_placeholder_genre_is_never_used():
