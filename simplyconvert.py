@@ -1569,6 +1569,10 @@ def cmd_identify(args, compress_result=None):
         out_root = compress_result["out_root"]
         manifest = compress_result["manifest"]
     else:
+        if not args.output:
+            sys.exit("identify : précisez le dossier de sortie avec "
+                     "-o/--output (le même qu'à la compression) — seules les "
+                     "copies y sont taguées, jamais les originaux.")
         out_root = os.path.abspath(args.output)
         try:
             with open(os.path.join(out_root, MANIFEST_NAME), encoding="utf-8") as f:
