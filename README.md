@@ -31,8 +31,13 @@ double-clique le script — ne l'arrête pas. Sorties et erreurs vont alors dans
 `journalctl --user --grep SimplyConvert`. Sans systemd, le script relance au
 premier plan.
 
-One window: source folder, output folder, mode, bitrate, auto-volume,
-dry-run — and an **APPLIQUER** button with a live log.
+One window: source folder, output folder, mode, bitrate, cores, auto-volume,
+dry-run — and an **APPLIQUER** button with a live log, a progress bar and an
+**ANNULER** button. Les réglages (dossiers, mode, débit, cœurs, options) sont
+mémorisés dans `gui.json`, à côté du script (fichier local, ignoré par git ; si
+ce dossier n'est pas inscriptible, dans `~/.music_compress/gui.json`), et
+rechargés au lancement — sauf si le dossier source mémorisé n'existe plus :
+l'interface repart alors des défauts (`~/Musique` → `~/Musique_ogg`, cœurs − 1).
 
 ## Command line
 
@@ -49,3 +54,21 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 - `identify` — fingerprint + tag artist/title/album/date/cover on the
   **copies** (converted files and copied originals)
 - `compressidentify` — both in one pass
+- `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
+  laissé libre à la machine).
+- un même morceau présent en plusieurs formats dans un dossier (« Titre.flac »
+  + « Titre.mp3 ») n'est converti qu'une fois, depuis la source la plus
+  fidèle (FLAC > ALAC > WAV > débit le plus élevé) ; les autres sont sautées
+  et comptées dans le résumé, jamais supprimées.
+- les analyses ReplayGain et les identifications sont mises en cache dans le
+  dossier de sortie (`.simplyconvert_rg_cache.json`,
+  `.simplyconvert_lookup_cache.json`) : relancer ne rejoue ni l'analyse ni les
+  requêtes AcoustID/MusicBrainz déjà faites.
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest -q tests/test_units.py   # règles pures, ni réseau ni ffmpeg
+python tests/run_ci.py                    # rejoue les étapes du workflow
+```

@@ -37,9 +37,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from mutagen import File as MutagenFile, MutagenError
@@ -95,6 +97,7 @@ MB_RATE_LIMIT_SEC = 1.1
 
 MANIFEST_NAME = ".simplyplay_manifest.json"
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
+LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
 
 # Cover-art scratch files land in the OS temp dir (not a hardcoded /tmp —
 # that path does not exist on Windows).
@@ -179,6 +182,79 @@ def destination_exists(out_dir: str, stem: str) -> bool:
     return os.path.exists(os.path.join(out_dir, f"{stem}.ogg"))
 
 
+# Le même morceau peut exister dans plusieurs formats dans un dossier
+# (« Titre.flac » + « Titre.mp3 », fréquent après un premier rip lossless).
+# Une seule source est convertie — la plus fidèle — et les autres sont sautées,
+# comptées dans le résumé : jamais supprimées, jamais réencodées en double.
+# Entre formats sans perte, FLAC passe avant ALAC, qui passe avant WAV.
+_LOSSLESS_EXT_RANK = {"flac": 3, "alac": 2, "wav": 1, "riff": 1, "bwf": 1}
+
+
+def pick_duplicate(candidates: list) -> list:
+    """Ordonne les sources d'un même morceau, la meilleure en premier.
+
+    candidates : (path, ext, lossless, kbps). Sans perte devant les formats
+    avec perte, puis FLAC/ALAC/WAV, puis débit le plus élevé, puis le chemin
+    (pour que deux exécutions choisissent toujours la même source).
+    """
+    def sort_key(candidate):
+        path, ext, lossless, kbps = candidate
+        if lossless:
+            return (0, -_LOSSLESS_EXT_RANK.get(ext, 0), path)
+        try:
+            rate = float(kbps or 0)
+        except (TypeError, ValueError):
+            rate = 0.0
+        return (1, -rate, path)
+
+    return sorted(candidates, key=sort_key)
+
+
+def find_duplicate_stems(files, probe_fn=None) -> dict:
+    """{source écartée: source gardée} pour les morceaux présents en
+    plusieurs formats dans un même dossier.
+
+    Un groupe = (dossier relatif, nom sans extension, casse ignorée). Seuls
+    les groupes qui contiennent vraiment plusieurs extensions sont sondés, et
+    seulement pour départager deux formats avec perte : les fichiers uniques
+    ne coûtent aucune analyse supplémentaire.
+    """
+    probe_fn = probe_fn or ffprobe_json
+    groups: dict = {}
+    for src, rel_dir, stem, ext in files:
+        groups.setdefault((rel_dir, stem.casefold()), []).append((src, rel_dir, stem, ext))
+
+    losers: dict = {}
+    for items in groups.values():
+        if len(items) < 2:
+            continue
+        candidates = []
+        for src, _rel_dir, _stem, ext in items:
+            probe = {} if ext in LOSSLESS_EXTENSIONS else probe_fn(src)
+            lossless = ext in LOSSLESS_EXTENSIONS or is_lossless(src, ext, probe)
+            kbps = 0.0
+            if not lossless:
+                try:
+                    kbps = float(probe.get("format", {}).get("bit_rate") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    kbps = 0.0
+            candidates.append((src, ext, lossless, kbps))
+        ordered = pick_duplicate(candidates)
+        keeper = ordered[0][0]
+        for src, _ext, _lossless, _kbps in ordered[1:]:
+            losers[src] = keeper
+    return losers
+
+
+def default_jobs() -> int:
+    """Parallélisme par défaut : un cœur laissé libre pour la machine."""
+    try:
+        cpus = os.cpu_count() or 1
+    except NotImplementedError:      # pragma: no cover — plateforme exotique
+        cpus = 1
+    return max(1, cpus - 1)
+
+
 # ----------------------------------------------------------------------------
 # ReplayGain — same math as ReplayGain.kt
 # ----------------------------------------------------------------------------
@@ -192,25 +268,49 @@ class RgCache:
         except (OSError, json.JSONDecodeError):
             self.data = {}
         self.dirty = False
+        # Plusieurs encodages en parallèle lisent et écrivent le cache.
+        self.lock = threading.Lock()
 
     def key(self, src: str) -> str:
         st = os.stat(src)
         return f"{os.path.realpath(src)}::{st.st_size}::{int(st.st_mtime)}"
 
     def get(self, src: str):
-        return self.data.get(self.key(src))
+        with self.lock:
+            return self.data.get(self.key(src))
 
     def put(self, src: str, gain: float, peak: float):
-        self.data[self.key(src)] = {"gain": round(gain, 6), "peak": round(peak, 6)}
-        self.dirty = True
+        with self.lock:
+            self.data[self.key(src)] = {"gain": round(gain, 6), "peak": round(peak, 6)}
+            self.dirty = True
 
     def save(self):
-        if self.dirty:
+        with self.lock:
+            if not self.dirty:
+                return
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.data, f)
             os.replace(tmp, self.path)
             self.dirty = False
+
+
+class LookupCache(RgCache):
+    """Résultat d'identification déjà obtenu pour un fichier (clé = chemin,
+    taille, mtime) : l'empreinte et les requêtes AcoustID/MusicBrainz ne sont
+    pas rejouées. Les pochettes ne sont pas stockées (trop lourdes en JSON),
+    seul l'identifiant de groupe l'est, pour la retélécharger au besoin.
+    """
+
+    def get(self, src: str):
+        with self.lock:
+            record = self.data.get(self.key(src))
+            return record if isinstance(record, dict) else None
+
+    def put(self, src: str, record: dict):
+        with self.lock:
+            self.data[self.key(src)] = record
+            self.dirty = True
 
 
 def measure_replaygain(src: str) -> tuple:
@@ -665,6 +765,16 @@ def cmd_compress(args) -> dict:
     src_root = os.path.abspath(args.source)
     out_root = os.path.abspath(args.output)
     os.makedirs(out_root, exist_ok=True)
+    # Un « .ogg.part » laissé par une exécution interrompue (annulation depuis
+    # le GUI, Ctrl-C) ne doit pas rester dans l'arbre de sortie : le fichier
+    # serait réencodé par-dessus, mais les autres traîneraient pour toujours.
+    for dirpath, _dirnames, filenames in os.walk(out_root):
+        for name in filenames:
+            if name.endswith(".ogg.part"):
+                try:
+                    os.remove(os.path.join(dirpath, name))
+                except OSError:
+                    pass
     rg_cache = RgCache(os.path.join(out_root, RG_CACHE_NAME))
     manifest_path = os.path.join(out_root, MANIFEST_NAME)
     try:
@@ -675,38 +785,61 @@ def cmd_compress(args) -> dict:
 
     t_start = time.monotonic()
     files = list(walk_library(src_root, out_root))
+    jobs = max(1, min(int(getattr(args, "jobs", default_jobs()) or 1),
+                      os.cpu_count() or 1))
     log(f"{len(files)} fichier(s) audio à traiter (auto-volume={'on' if args.auto_volume else 'off'}, "
         f"{args.bitrate} kbps, "
-        f"{'vitesse maximale' if getattr(args, 'fast', False) else 'priorité basse'})")
+        f"{'vitesse maximale' if getattr(args, 'fast', False) else 'priorité basse'}, "
+        f"{jobs} encodage(s) en parallèle)")
+
+    # Même morceau dans plusieurs formats (« Titre.flac » + « Titre.mp3 ») :
+    # une seule conversion, la source la plus fidèle. Les autres sont sautées
+    # et comptées — jamais supprimées, jamais réencodées en double.
+    same_track = find_duplicate_stems(files)
+    if same_track:
+        log(f"{len(same_track)} fichier(s) en double dans un format moins bon "
+            f"seront sautés (la version sans perte est convertie)")
 
     stats = {"converted": 0, "kept": 0, "copied": 0, "failed": 0,
-             "dest_exists": 0}
+             "dest_exists": 0, "same_track": 0}
     if not getattr(args, "fast", False):
         try:
             os.nice(10)  # low priority, like the app's MIN_PRIORITY engine
         except (AttributeError, OSError):
             pass
 
-    for i, (src, rel_dir, stem, ext) in enumerate(files, 1):
+    manifest_lock = threading.Lock()
+
+    def process(job):
+        """Convertit un fichier et renvoie (lignes à journaliser, compteur,
+        entrée de manifeste). Aucune écriture d'écran ici : le fil principal
+        affiche les lignes dans l'ordre des fichiers, donc le journal reste
+        lisible même quand plusieurs encodages tournent en parallèle."""
+        i, (src, rel_dir, stem, ext) = job
         rel_src = os.path.relpath(src, src_root)
+        tag = f"  [{i}/{len(files)}]"
+        lines: list = []
         out_dir = os.path.join(out_root, rel_dir)
         os.makedirs(out_dir, exist_ok=True)
+
+        if src in same_track:
+            lines.append(f"{tag} même morceau déjà pris en meilleure qualité "
+                         f"({os.path.basename(same_track[src])}), sauté : {rel_src}")
+            return lines, "same_track", None
 
         # Idempotency: an existing, non-stale output wins.
         existing = manifest.get(rel_src)
         if existing and os.path.exists(os.path.join(out_root, existing)) \
                 and os.path.getmtime(os.path.join(out_root, existing)) >= os.path.getmtime(src):
-            stats["kept"] += 1
-            continue
+            return lines, "kept", None
 
         # Per-track wall time: everything for this file counts (probe,
         # ReplayGain analysis, encode, tag copy).
         t0 = time.monotonic()
         probe = ffprobe_json(src)
         if not probe:
-            log(f"  [{i}/{len(files)}] illisible, ignoré : {rel_src}")
-            stats["failed"] += 1
-            continue
+            lines.append(f"{tag} illisible, ignoré : {rel_src}")
+            return lines, "failed", None
         lossless = is_lossless(src, ext, probe)
 
         # No bitrate pre-filter, like the app: encode, then let the size gate
@@ -721,9 +854,8 @@ def cmd_compress(args) -> dict:
         # never write a Title-2.ogg / Title-2.mp3 duplicate.
         if destination_exists(out_dir, stem) or os.path.exists(
                 os.path.join(out_dir, f"{stem}.{ext}")):
-            log(f"  [{i}/{len(files)}] destination déjà présente, sauté : {rel_src}")
-            stats["dest_exists"] += 1
-            continue
+            lines.append(f"{tag} destination déjà présente, sauté : {rel_src}")
+            return lines, "dest_exists", None
 
         # ReplayGain analysis (cached) — feeds the tags written on the copy.
         rg = None
@@ -736,21 +868,20 @@ def cmd_compress(args) -> dict:
                     rg_cache.save()
                     cached = rg_cache.get(src)
                 except RuntimeError as e:
-                    log(f"  [{i}/{len(files)}] RG indisponible ({e}) : {rel_src}")
+                    lines.append(f"{tag} RG indisponible ({e}) : {rel_src}")
             if cached:
                 rg = (cached["gain"], cached["peak"])
 
-        log(f"  [{i}/{len(files)}] conversion : {rel_src}")
+        lines.append(f"{tag} conversion : {rel_src}")
         tmp = os.path.join(out_dir, f"{stem}.ogg") + ".part"
         try:
             convert_to_ogg(src, tmp, args.bitrate)
             copy_tags_with_cover(src, tmp, rg)
         except RuntimeError as e:
-            log(f"      échec : {e}")
-            stats["failed"] += 1
+            lines.append(f"      échec : {e}")
             if os.path.exists(tmp):
                 os.remove(tmp)
-            continue
+            return lines, "failed", None
 
         # Size gate: lossy copies must be smaller, like the app — and when
         # the result would be bigger, the ORIGINAL is copied as-is to the
@@ -760,21 +891,36 @@ def cmd_compress(args) -> dict:
             os.remove(tmp)
             copy_dst = os.path.join(out_dir, f"{stem}.{ext}")
             shutil.copy2(src, copy_dst)
-            manifest[rel_src] = os.path.relpath(copy_dst, out_root)
-            stats["copied"] += 1
-            log(f"      résultat plus gros que l'original — original copié "
-                f"({os.path.getsize(src) // 1024} ko)")
-            continue
+            lines.append(f"      résultat plus gros que l'original — original copié "
+                         f"({os.path.getsize(src) // 1024} ko)")
+            return lines, "copied", (rel_src, os.path.relpath(copy_dst, out_root))
 
         final = tmp[:-len(".part")]
         os.replace(tmp, final)
-        manifest[rel_src] = os.path.relpath(final, out_root)
         saved = os.path.getsize(src) - new_size
-        stats["converted"] += 1
-        log(f"      → {os.path.relpath(final, out_root)} "
-            f"({os.path.getsize(src) // 1024} → {new_size // 1024} ko, "
-            f"{'-' if saved >= 0 else '+'}{abs(saved) // 1024} ko, "
-            f"{time.monotonic() - t0:.1f} s)")
+        lines.append(f"      → {os.path.relpath(final, out_root)} "
+                     f"({os.path.getsize(src) // 1024} → {new_size // 1024} ko, "
+                     f"{'-' if saved >= 0 else '+'}{abs(saved) // 1024} ko, "
+                     f"{time.monotonic() - t0:.1f} s)")
+        return lines, "converted", (rel_src, os.path.relpath(final, out_root))
+
+    def finish(lines, counter, entry):
+        for line in lines:
+            log(line)
+        if counter:
+            stats[counter] += 1
+        if entry:
+            with manifest_lock:
+                manifest[entry[0]] = entry[1]
+
+    if jobs > 1:
+        # pool.map conserve l'ordre des fichiers : le journal reste rangé.
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for result in pool.map(process, enumerate(files, 1)):
+                finish(*result)
+    else:
+        for result in map(process, enumerate(files, 1)):
+            finish(*result)
 
     # Recopie exacte des fichiers annexes (jpg/jpeg/png/txt/doc/docx/odt/xls/
     # xlsx/ods) dans la sortie, même nom, écrasement si présent.
@@ -797,7 +943,8 @@ def cmd_compress(args) -> dict:
     log(f"\nRésumé : {stats['converted']} convertis, {stats['copied']} originaux copiés "
         f"(résultat plus gros), {stats['kept']} déjà à jour, "
         f"{stats['dest_exists']} sautés "
-        f"(destination présente), {stats['failed']} échecs — {elapsed:.1f} s"
+        f"(destination présente), {stats['same_track']} sautés "
+        f"(même morceau en meilleure qualité), {stats['failed']} échecs — {elapsed:.1f} s"
         + (f" ({elapsed / stats['converted']:.1f} s/morceau)" if stats["converted"] else ""))
     log(f"Espace : {total_src // (1024 * 1024)} Mo → {total_out // (1024 * 1024)} Mo "
         f"(gagné : {(total_src - total_out) // (1024 * 1024)} Mo)")
@@ -931,13 +1078,31 @@ def pick_candidate(root: dict, duration: int):
     return cands[0]
 
 
+def fetch_cover(group_id: str):
+    """Pochette 250 px d'un groupe MusicBrainz (None si elle n'existe pas)."""
+    if not group_id:
+        return None
+    try:
+        req = urllib.request.Request(
+            f"https://coverartarchive.org/release-group/"
+            f"{urllib.parse.quote(group_id, safe='')}/front-250",
+            headers={"User-Agent": MB_UA})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status == 200 and resp.headers.get_content_type().startswith("image/"):
+                return resp.read()
+    except OSError:
+        pass
+    return None
+
+
 def fetch_album_info(
     rec: dict,
     *,
     needs_year: bool = True,
     needs_genre: bool = True,
 ) -> tuple:
-    """Return (album, Android-style year, Android-style genre, cover bytes).
+    """Return (album, Android-style year, Android-style genre, cover bytes,
+    release-group id).
 
     Selection and enrichment mirror TagFetcher.kt: choose the earliest dated
     non-secondary AcoustID release group (or earliest group of any type if
@@ -951,7 +1116,7 @@ def fetch_album_info(
     best = min(pool, key=lambda g: g.get("first-release-date") or "9999") \
         if pool else None
     if best is None:
-        return None, "", "", None
+        return None, "", "", None, ""
 
     group_id = (best.get("id") or "").strip()
     album = (best.get("title") or "").strip()
@@ -979,18 +1144,7 @@ def fetch_album_info(
         except (OSError, json.JSONDecodeError) as e:
             log(f"      MusicBrainz extras indisponibles : {e}")
 
-    cover = None
-    if group_id:
-        try:
-            req = urllib.request.Request(
-                f"https://coverartarchive.org/release-group/{urllib.parse.quote(group_id, safe='')}/front-250",
-                headers={"User-Agent": MB_UA})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                if resp.status == 200 and resp.headers.get_content_type().startswith("image/"):
-                    cover = resp.read()
-        except OSError:
-            pass
-    return album, year, genre, cover
+    return album, year, genre, fetch_cover(group_id), group_id
 
 
 def pick_android_genre(genres: list[dict], tags: list[dict]) -> str:
@@ -1137,45 +1291,67 @@ def cmd_identify(args, compress_result=None):
         return
 
     fpcalc = find_fpcalc()
+    lookup_cache = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
     t_start = time.monotonic()
     log(f"\nIdentification de {len(pending)} copie(s) compressée(s)…")
 
-    ok = no_match = failed = 0
+    ok = no_match = failed = cached_hits = 0
     for i, path in enumerate(pending, 1):
         name = os.path.relpath(path, out_root)
         probe = ffprobe_json(path)
         dur = duration_seconds(probe)
         log(f"  [{i}/{len(pending)}] {name}")
         t0 = time.monotonic()
-        try:
-            fp = fingerprint(path, dur, fpcalc)
-        except RuntimeError as e:
-            log(f"      empreinte impossible : {e}")
-            failed += 1
-            continue
-        root = acoustid_lookup(fp, dur)
-        if root.get("status") != "ok":
-            failed += 1
-            continue
-        best = pick_candidate(root, dur)
-        if not best:
-            log("      aucune correspondance")
-            no_match += 1
-            continue
-        score, delta, artist, title, rec = best
-        # Android only requests MusicBrainz year/genre data when those fields
-        # are missing on the source. Keep existing values when absent online.
-        try:
-            current_audio = MutagenFile(path, easy=True)
-            current_tags = current_audio.tags or {} if current_audio is not None else {}
-        except (MutagenError, OSError):
-            current_tags = {}
-        needs_year = not bool(read_field(current_tags, "date")
-                              or read_field(current_tags, "year"))
-        needs_genre = not bool(read_field(current_tags, "genre"))
-        album, year, genre, cover = fetch_album_info(
-            rec, needs_year=needs_year, needs_genre=needs_genre,
-        )
+        cached = lookup_cache.get(path)
+        if cached is not None:
+            # Déjà identifié lors d'une exécution précédente : ni empreinte ni
+            # requête AcoustID/MusicBrainz (la pochette, elle, n'est pas mise
+            # en cache — trop lourde en JSON — et se retélécharge au besoin).
+            cached_hits += 1
+            score = float(cached.get("score") or 0.0)
+            delta = cached.get("delta") or 0
+            artist = cached.get("artist") or ""
+            title = cached.get("title") or ""
+            album = cached.get("album") or ""
+            year = cached.get("year") or ""
+            genre = cached.get("genre") or ""
+            cover = fetch_cover(cached.get("group_id") or "")
+            log("      (cache : empreinte et requêtes évitées)")
+        else:
+            try:
+                fp = fingerprint(path, dur, fpcalc)
+            except RuntimeError as e:
+                log(f"      empreinte impossible : {e}")
+                failed += 1
+                continue
+            root = acoustid_lookup(fp, dur)
+            if root.get("status") != "ok":
+                failed += 1
+                continue
+            best = pick_candidate(root, dur)
+            if not best:
+                log("      aucune correspondance")
+                no_match += 1
+                continue
+            score, delta, artist, title, rec = best
+            # Android only requests MusicBrainz year/genre data when those
+            # fields are missing on the source. Keep existing values when
+            # absent online.
+            try:
+                current_audio = MutagenFile(path, easy=True)
+                current_tags = current_audio.tags or {} if current_audio is not None else {}
+            except (MutagenError, OSError):
+                current_tags = {}
+            needs_year = not bool(read_field(current_tags, "date")
+                                  or read_field(current_tags, "year"))
+            needs_genre = not bool(read_field(current_tags, "genre"))
+            album, year, genre, cover, group_id = fetch_album_info(
+                rec, needs_year=needs_year, needs_genre=needs_genre,
+            )
+            lookup_cache.put(path, {"title": title, "artist": artist,
+                                    "album": album, "year": year,
+                                    "genre": genre, "score": round(score, 4),
+                                    "delta": delta, "group_id": group_id})
         if args.dry_run:
             log(f"      (dry-run) « {title} » — {artist}"
                 + (f" — {album} ({year})" if album else "")
@@ -1211,8 +1387,11 @@ def cmd_identify(args, compress_result=None):
             + (f" — {genre}" if genre else "")
             + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
         ok += 1
+    lookup_cache.save()
     summary = (f"\nIdentification : {ok} tagués, {no_match} sans correspondance, "
                f"{failed} échecs")
+    if cached_hits:
+        summary += f", {cached_hits} depuis le cache"
     if already_tagged:
         summary += f", {already_tagged} déjà tagués ignorés"
     log(summary
@@ -1238,6 +1417,8 @@ def main():
     p.add_argument("--no-auto-volume", dest="auto_volume", action="store_false")
     p.add_argument("--fast", action="store_true",
                    help="exécuter à pleine vitesse (pas de priorité basse)")
+    p.add_argument("--jobs", type=int, default=default_jobs(), metavar="N",
+                   help="fichiers encodés en parallèle (défaut : cœurs - 1)")
     p.add_argument("--dry-run", action="store_true")
 
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
@@ -1251,6 +1432,8 @@ def main():
     p.add_argument("--no-auto-volume", dest="auto_volume", action="store_false")
     p.add_argument("--fast", action="store_true",
                    help="exécuter à pleine vitesse (pas de priorité basse)")
+    p.add_argument("--jobs", type=int, default=default_jobs(), metavar="N",
+                   help="fichiers encodés en parallèle (défaut : cœurs - 1)")
     p.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()

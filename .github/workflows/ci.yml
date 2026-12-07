@@ -49,6 +49,13 @@ jobs:
           fpcalc -version
           python --version
 
+      - name: Unit tests
+        run: |
+          # Règles pures (doublons, alias de balises, défauts, suivis de
+          # dossier) — rapides, sans ffmpeg ni réseau.
+          pip install pytest
+          python -m pytest -q tests/test_units.py
+
       - name: Generate a test tone
         shell: bash
         run: |

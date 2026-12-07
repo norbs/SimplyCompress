@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 .simplyplay_manifest.json
 .simplyconvert_rg_cache.json
+gui.json
