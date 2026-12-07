@@ -784,10 +784,13 @@ def test_meta_pending_entry_lists_what_is_missing():
 
 @pytest.mark.skipif(gui is None, reason="tkinter indisponible")
 def test_pending_note_says_when_the_retry_is_planned():
+    # Marge de 10 min : la troncature à la seconde ne fait pas basculer
+    # l'arrondi d'une heure à l'autre (sinon le test dépend de l'instant).
     item = {"output": "x.ogg", "fields": ["genre"],
-            "next_try": int(time.time()) + 3600}
+            "next_try": int(time.time()) + 3 * 3600 + 600}
     note = gui.pending_note([item])
-    assert "métadonnées incomplètes" in note and "1 h" in note
+    assert "métadonnées incomplètes" in note and "3 h" in note
+    assert "reprise prévue dans" in note
     assert gui.pending_note([]) == ""
     assert "reprise prévue" in gui.pending_note([{"next_try": 0}])
 

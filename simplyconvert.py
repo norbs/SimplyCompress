@@ -1366,11 +1366,24 @@ def cmd_compress(args) -> dict:
         return (lines, "converted",
                 (rel_src, os.path.relpath(final, out_root)), None)
 
+    # Fichiers « déjà à jour » : ils ne produisent aucune ligne. On en résume
+    # le nombre entre deux traitements réels, sinon le journal saute de
+    # [1/N] à [3924/N] sans rien dire (impression que le programme a sauté
+    # des morceaux).
+    kept_run = 0
+
     def finish(lines, counter, entry, failure):
-        for line in lines:
-            log(line)
+        nonlocal kept_run
         if counter:
             stats[counter] += 1
+        if counter == "kept":
+            kept_run += 1          # aucune ligne : compté, puis résumé
+            return
+        if kept_run:
+            log(f"      {kept_run} fichier(s) déjà traités")
+            kept_run = 0
+        for line in lines:
+            log(line)
         if failure:
             with manifest_lock:
                 failures.append(failure)
@@ -1386,6 +1399,9 @@ def cmd_compress(args) -> dict:
     else:
         for result in map(process, enumerate(files, 1)):
             finish(*result)
+    if kept_run:
+        log(f"      {kept_run} fichier(s) déjà traités")
+        kept_run = 0
 
     # Recopie exacte des fichiers annexes (jpg/jpeg/png/txt/doc/docx/odt/xls/
     # xlsx/ods) dans la sortie, même nom, écrasement si présent.
