@@ -900,3 +900,46 @@ def test_manifest_is_written_before_the_run_ends(tmp_path, monkeypatch):
     monkeypatch.setattr(sc, "convert_to_ogg", spy)
     _run_compress(src, out, tmp_path / "r.json", monkeypatch)
     assert "00.wav" in seen      # déjà écrit alors que le passage tourne
+
+
+def _ffmpeg(*args):
+    """Encode un fichier de test avec ffmpeg (flac, mp3…)."""
+    import subprocess
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *map(str, args)],
+                   check=True, capture_output=True)
+
+
+def test_duplicate_format_loser_is_recorded_and_not_probed_again(tmp_path,
+                                                                monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    wav = _wav(src / "Titre.wav", seconds=0.5, rate=44100)
+    mp3 = src / "Titre.mp3"
+    flac = src / "Titre.flac"
+    _ffmpeg("-i", wav, "-c:a", "flac", flac)
+    _ffmpeg("-i", wav, "-c:a", "libmp3lame", "-b:a", "128k", mp3)
+    os.remove(wav)                     # ne reste que le doublon flac + mp3
+
+    report = tmp_path / "rapport.json"
+    first = _run_compress(src, out, report, monkeypatch)
+    assert first["summary"]["converted"] == 1
+    assert first["summary"]["same_track"] == 1
+
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), encoding="utf-8") as f:
+        manifest = json.load(f)
+    # Le doublon écarté pointe vers la copie du format retenu (le FLAC).
+    assert manifest == {"Titre.flac": "Titre.ogg", "Titre.mp3": "Titre.ogg"}
+
+    probes = []
+    real_probe = sc.ffprobe_json
+    monkeypatch.setattr(sc, "ffprobe_json",
+                        lambda path: probes.append(path) or real_probe(path))
+    second = _run_compress(src, out, report, monkeypatch)
+    assert second["summary"]["kept"] == 2
+    assert second["summary"]["same_track"] == 0
+    assert second["summary"]["dest_exists"] == 0
+    # Seule la sonde de classement des doublons reste, sur le MP3 : le FLAC et
+    # le doublon écarté sont reconnus par le manifeste, sans sonde de sortie.
+    assert probes == [str(mp3)]

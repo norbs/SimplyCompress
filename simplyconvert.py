@@ -1255,6 +1255,18 @@ def cmd_compress(args) -> dict:
         out_dir = os.path.join(out_root, rel_dir)
         os.makedirs(out_dir, exist_ok=True)
 
+        # Idempotency: an existing, non-stale output wins — avant tout le
+        # reste, y compris le classement des doublons de format : un doublon
+        # déjà inscrit au manifeste (il pointe vers la copie du format
+        # retenu) est un fichier traité, pas un doublon à re-signaler.
+        existing = manifest.get(rel_src)
+        if existing:
+            existing_path = os.path.join(out_root, existing)
+            if os.path.exists(existing_path) \
+                    and os.path.getmtime(existing_path) >= os.path.getmtime(src) \
+                    and not output_problem(existing_path):
+                return lines, "kept", None, None
+
         if src in same_track:
             lines.append(f"{tag} même morceau déjà pris en meilleure qualité "
                          f"({os.path.basename(same_track[src])}), sauté : {rel_src}")
@@ -1269,15 +1281,6 @@ def cmd_compress(args) -> dict:
                 if os.path.exists(candidate) \
                         and os.path.getmtime(candidate) >= os.path.getmtime(src):
                     return lines, "kept", None, None
-
-        # Idempotency: an existing, non-stale output wins.
-        existing = manifest.get(rel_src)
-        if existing:
-            existing_path = os.path.join(out_root, existing)
-            if os.path.exists(existing_path) \
-                    and os.path.getmtime(existing_path) >= os.path.getmtime(src) \
-                    and not output_problem(existing_path):
-                return lines, "kept", None, None
 
         # Per-track wall time: everything for this file counts (probe,
         # ReplayGain analysis, encode, tag copy).
