@@ -109,7 +109,8 @@ class App(tk.Tk):
         mode_box.grid(row=2, column=1, sticky="w", padx=6)
 
         row(opts, 3, "Débit Ogg/Opus")
-        self.br_var = tk.IntVar(value=160)
+        # 128 kbps is the engine default (DEFAULT_BITRATE_KBPS in simplyconvert.py).
+        self.br_var = tk.IntVar(value=128)
         br_box = ttk.Combobox(opts, textvariable=self.br_var, state="readonly",                               values=[128, 160, 180, 256], width=22)
         br_box.grid(row=3, column=1, sticky="w", padx=6)
 

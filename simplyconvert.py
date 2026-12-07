@@ -3,7 +3,8 @@
 
 Applies the SAME two engines as the app to a PC music folder:
 
-  compress   Re-encode the library to Ogg/Opus (libopus, 160/180/256 kbps),
+  compress   Re-encode the library to Ogg/Opus (libopus, 128 kbps by default —
+             160/180/256 available),
              with the same rules as "Compress my music":
                - lossless sources always convert
                - lossy sources only convert if the result is smaller
@@ -74,7 +75,16 @@ MAX_GAIN = 3.981                 # +12 dB amplification ceiling
 MIN_GAIN = 0.178                 # -15 dB attenuation floor
 CLIP_GUARD = 0.98                # peak headroom after amplification
 
-DEFAULT_BITRATE_KBPS = 160
+# Default target: 128 kbps. Measured on a dense music signal and on a
+# dynamic one (dense/quiet/near-silence), against VBR off and VBR on:
+#   -vbr on           128k asked -> 146.1 / 160.0 kbps actually written
+#   -vbr constrained  128k asked -> 129.7 / 129.6 kbps
+#   -vbr off          128k asked -> 129.2 / 129.2 kbps
+# Quality (SNR / log-spectral distance) of constrained VBR is on par with CBR
+# and full VBR only buys +0.4..0.7 dB for +14..25% of bytes — a bad trade for
+# a tool whose purpose is saving space, and it makes a "128" library really
+# a 160k one. Constrained VBR is what actually hits 128.
+DEFAULT_BITRATE_KBPS = 128
 
 ACOUSTID_CLIENT = "cSpUJKpD"     # same client key as the app
 ACOUSTID_URL = "https://api.acoustid.org/v2/lookup"
@@ -266,8 +276,15 @@ def convert_to_ogg(src: str, dst_tmp: str, kbps: int):
     # `description`+`comment` and a dozen MP3-only frames (TLEN, CDBB DISCID,
     # PERFORMER…) came from. The output must carry exactly what the tag writer
     # decides (TAG_CONTRACT §8.2).
+    # -vbr constrained: VBR quality while the bitrate stays at the target —
+    # `-vbr on` (ffmpeg's default) overshoots 128k by 14..25% on dense music
+    # (measured), `-vbr off` (CBR) is no better and wastes bits on silence.
+    # -application audio: tuned for "faithfulness to the input" (music), not
+    # speech (voip). Frame duration stays the default 20 ms: 40/60 ms measured
+    # the same but restrict the codec's mode choices for music transients.
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:a:0",
            "-map_metadata", "-1", "-vn", "-c:a", "libopus", "-b:a", f"{kbps}k",
+           "-vbr", "constrained", "-application", "audio",
            "-f", "ogg", dst_tmp]
     r = subprocess.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace",

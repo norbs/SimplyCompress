@@ -35,6 +35,10 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 
 - `compress` — convert to Ogg/Opus (lossless always; lossy only if smaller —
   when the result is bigger, the original is copied as-is to the output tree)
+- default target: **128 kbps, constrained VBR** (`--bitrate 128|160|180|256`).
+  Measured on dense and dynamic music, `-vbr on` writes 146–160 kbps when asked
+  for 128 (+14–25 %) for only +0.4–0.7 dB; constrained VBR lands at 129.6 kbps
+  with quality on par with CBR, so it is what the tool uses.
 - `identify` — fingerprint + tag artist/title/album/date/cover on the
   **copies** (converted files and copied originals)
 - `compressidentify` — both in one pass
