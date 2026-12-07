@@ -54,6 +54,14 @@ SETTINGS_PATH = default_settings_path()
 
 # Le moteur journalise « [12/345] … » : c'est ce qui alimente la progression.
 PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]")
+# Le journal doit bouger au moins toutes les 5 s, même quand le moteur se tait
+# (encodage d'un long morceau, empreinte, requête réseau). Un rappel par
+# seconde et un battement à 4 s garantissent un écart maximal de 5 s.
+TICK_MS = 1000
+HEARTBEAT_SEC = 4.0
+# Lignes insérées par passage de la pompe : une rafale de milliers de lignes
+# gelait la fenêtre plusieurs secondes (défilement recalculé à chaque ligne).
+MAX_LINES_PER_PUMP = 400
 
 
 # Rapport du dernier traitement, écrit par le moteur (--report) : il alimente
@@ -185,6 +193,7 @@ class ApplyLog:
         # loop », et tout le suivi du traitement était perdu).
         self.on_line = on_line
         self.on_finished = on_finished
+        self.last_insert = time.monotonic()
         self.widget.tag_configure("dim", foreground=DIM)
         self.widget.tag_configure("err", foreground="#FF8A80")
         self.widget.tag_configure("ok", foreground="#8CE99A")
@@ -201,7 +210,7 @@ class ApplyLog:
             inserted = False
             self.widget.configure(state="normal")
             try:
-                while True:
+                for _ in range(MAX_LINES_PER_PUMP):
                     item = self.q.get_nowait()
                     if isinstance(item, tuple):
                         # (« fin », code) : posé par le thread de lecture.
@@ -211,14 +220,32 @@ class ApplyLog:
                     self.widget.insert(tk.END, item + "\n", log_tag(item))
                     if self.on_line:
                         self.on_line(item)
-                    self.widget.see(tk.END)
                     inserted = True
             except queue.Empty:
                 pass
             if inserted:
+                # Un seul défilement par lot : see() à chaque ligne rendait la
+                # fenêtre pâteuse dès que le moteur écrivait vite.
                 self.widget.see(tk.END)
+                self.last_insert = time.monotonic()
             self.widget.configure(state="disabled")
             self.timer = self.widget.after(120, self.pump)
+        except tk.TclError:
+            return
+
+    def note(self, text: str):
+        """Écrit une ligne hors file (battement de cœur), en grisé.
+
+        Appelé depuis le thread Tk uniquement, comme pump().
+        """
+        try:
+            if not self.widget.winfo_exists():
+                return
+            self.widget.configure(state="normal")
+            self.widget.insert(tk.END, text + "\n", "dim")
+            self.widget.see(tk.END)
+            self.widget.configure(state="disabled")
+            self.last_insert = time.monotonic()
         except tk.TclError:
             return
 
@@ -242,6 +269,7 @@ class App(tk.Tk):
         self.proc = None
         self.cancelled = False
         self.force_timer = None
+        self.tick_timer = None
         self.cpu = os.cpu_count() or 1
         self.saved = resume_settings(load_settings())
         # Rapport du dernier traitement (relu pour le panneau d'échecs) et
@@ -423,6 +451,9 @@ class App(tk.Tk):
                                on_line=self._on_log_line,
                                on_finished=self._finished)
         self.pumper.timer = self.log_widget.after(120, self.pumper.pump)
+        # Battement : sans lui, un encodage long laisse le journal figé et
+        # l'appli paraît bloquée (voir _tick).
+        self.tick_timer = self.after(TICK_MS, self._tick)
 
         # Le dossier de sortie suit la source quel que soit le moyen de la
         # changer : frappe dans le champ, collage, ou dialogue « Parcourir… ».
@@ -522,6 +553,12 @@ class App(tk.Tk):
         # Les rappels planifiés doivent être annulés avant la destruction :
         # sinon Tk les déclenche sur des widgets qui n'existent plus.
         self.pumper.stop()
+        if self.tick_timer is not None:
+            try:
+                self.after_cancel(self.tick_timer)
+            except tk.TclError:
+                pass
+            self.tick_timer = None
         if self.force_timer is not None:
             try:
                 self.after_cancel(self.force_timer)
@@ -671,6 +708,18 @@ class App(tk.Tk):
                 self.proc.kill()
 
         self.force_timer = self.after(3000, force)
+
+    def _tick(self):
+        """Rafraîchit le journal au moins toutes les 5 s pendant un passage."""
+        try:
+            if self.proc and self.proc.poll() is None:
+                idle = time.monotonic() - self.pumper.last_insert
+                if idle >= HEARTBEAT_SEC:
+                    elapsed = human_duration(time.monotonic() - self.t_start)
+                    self.pumper.note(f"      · en cours depuis {elapsed}")
+            self.tick_timer = self.after(TICK_MS, self._tick)
+        except tk.TclError:
+            return          # fenêtre déjà fermée
 
     def _on_log_line(self, line: str):
         """Progression et dernier fichier, lus dans le journal (thread Tk)."""

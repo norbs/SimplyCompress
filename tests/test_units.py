@@ -10,6 +10,7 @@ les valeurs par défaut et le suivi du dossier de sortie.
 
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -644,3 +645,62 @@ def test_dropped_cache_key_is_not_resurrected_by_the_save_merge(tmp_path):
     assert old_key not in reloaded.data
     assert len(reloaded.data) == 1
     assert reloaded.get(str(src))["year"] == "1985"
+
+
+# ---------------------------------------------------------------------------
+# Journal du GUI : rafales bornées et battement de cœur
+# ---------------------------------------------------------------------------
+
+class _FakeText:
+    """Widget Tk minimal : la pompe et le battement ne touchent que ceci."""
+
+    def __init__(self):
+        self.lines = []
+        self.sees = 0
+        self.state = "normal"
+
+    def tag_configure(self, *args, **kwargs):
+        pass
+
+    def insert(self, index, text, tag=None):
+        self.lines.append(text)
+
+    def see(self, index):
+        self.sees += 1
+
+    def configure(self, **kwargs):
+        self.state = kwargs.get("state", self.state)
+
+    def winfo_exists(self):
+        return True
+
+    def after(self, ms, callback):
+        return "timer"
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_log_pump_bounds_a_burst_and_keeps_one_scroll():
+    """Une rafale ne doit ni geler la fenêtre ni multiplier les défilements."""
+    widget = _FakeText()
+    log = gui.ApplyLog(widget, queue.Queue())
+    log.q.put("début")
+    log.pump()
+    assert widget.sees == 1 and widget.lines == ["début\n"]
+
+    for i in range(gui.MAX_LINES_PER_PUMP * 2):
+        log.q.put(f"ligne {i}")
+    log.pump()
+    assert len(widget.lines) == 1 + gui.MAX_LINES_PER_PUMP
+    assert log.q.qsize() == gui.MAX_LINES_PER_PUMP     # le reste attend
+    assert widget.sees == 2                            # un seul see() par lot
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_heartbeat_line_marks_the_journal_as_alive():
+    widget = _FakeText()
+    log = gui.ApplyLog(widget, queue.Queue())
+    log.last_insert = time.monotonic() - gui.HEARTBEAT_SEC - 1
+    assert time.monotonic() - log.last_insert >= gui.HEARTBEAT_SEC
+    log.note("      · en cours depuis 10 s")
+    assert "en cours depuis" in widget.lines[-1]
+    assert time.monotonic() - log.last_insert < gui.HEARTBEAT_SEC
