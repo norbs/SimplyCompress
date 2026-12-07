@@ -94,14 +94,29 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 - une sortie déjà présente n'est **pas** crue sur parole : une copie vide,
   tronquée ou d'une autre durée est refaite (sinon une piste manquante
   passerait pour convertie à chaque reprise).
+- les copies reconnues par le garde-fou « destination déjà présente » sont
+  adoptées dans le manifeste (`.simplyplay_manifest.json`), comme les doublons
+  de format écartés : sans cela elles revenaient, sondées et journalisées, à
+  chaque exécution. Le manifeste est réécrit **pendant** le passage (toutes les
+  200 copies ou toutes les 60 s, écriture atomique `tmp` + `rename`, plus une
+  écriture finale) : un Ctrl-C, un Stop ou un plantage ne perd plus les
+  conversions déjà faites.
 - garde-fous avant le premier fichier : une sortie égale à la source, ou à
   l'intérieur d'elle (et l'inverse), est refusée ; l'espace disque nécessaire
   est estimé et comparé au libre avant de démarrer.
 - `--report FICHIER` — rapport JSON de fin (résumé, espace gagné, doublons
   sautés, liste des échecs avec leur raison). Par défaut :
   `<sortie>/.simplyconvert_report.json`.
-- `--retry-report FICHIER` — ne retraite que les fichiers en échec de ce
-  rapport, au lieu de toute la bibliothèque.
+- `--retry-report FICHIER` — ne retraite que ce que le rapport précédent
+  laisse en suspens, au lieu de toute la bibliothèque : les échecs, et les
+  copies aux métadonnées incomplètes (`meta_pending`, année/genre manquants),
+  retrouvées via le manifeste. `compressidentify --retry-report` redemande
+  ainsi le seul tag manquant sans réencoder ni re-sonder le reste.
+- `--prune` — liste, en fin de passage, les copies de sortie dont la source a
+  disparu et les entrées de manifeste orphelines. `--prune --prune-delete`
+  les supprime ; sans `--prune-delete` rien n'est touché (`--dry-run` par
+  défaut). Les suppressions ne sortent jamais du dossier de sortie et les
+  originaux ne sont jamais modifiés.
 
 ## Réseau, reprise et métadonnées
 

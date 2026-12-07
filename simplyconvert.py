@@ -149,8 +149,10 @@ META_RETRY_MAX_SEC = 6 * 3600.0
 MANIFEST_NAME = ".simplyplay_manifest.json"
 # Le manifeste n'est pas seulement écrit en fin de passage : sans cela une
 # interruption (Ctrl-C, bouton Stop, plantage) perdait toutes les conversions
-# du passage, qui revenaient ensuite en « destination déjà présente ».
-MANIFEST_SAVE_INTERVAL_S = 30.0
+# du passage, qui revenaient ensuite en « destination déjà présente ». Il est
+# réécrit atomiquement toutes les 60 s, ou toutes les 200 copies.
+MANIFEST_SAVE_INTERVAL_S = 60.0
+MANIFEST_SAVE_EVERY = 200
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
 LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
 # Pochettes récupérées, une par release-group : une bibliothèque entière ne
@@ -347,21 +349,126 @@ def write_report(path: str, report: dict) -> None:
         log(f"(rapport non écrit : {e})")
 
 
-def load_retry(report_path: str, stage: str) -> set:
-    """Chemins à reprendre : les échecs d'un rapport précédent, même étape."""
+def _read_retry_report(report_path: str) -> dict:
     try:
         with open(report_path, encoding="utf-8") as f:
-            report = json.load(f)
+            return json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         sys.exit(f"Rapport de reprise illisible ({report_path}) : {e}")
+
+
+def load_retry(report_path: str, stage: str) -> set:
+    """Chemins à reprendre : les échecs d'un rapport précédent, même étape."""
     wanted = set()
-    for item in report.get("failures") or []:
+    for item in _read_retry_report(report_path).get("failures") or []:
         if not isinstance(item, dict) or item.get("stage") != stage:
             continue
         key = item.get("output") if stage == "identify" else item.get("source")
         if key:
             wanted.add(key)
     return wanted
+
+
+def load_pending_outputs(report_path: str) -> set:
+    """Copies du rapport précédent aux métadonnées incomplètes (année/genre).
+
+    Ce sont des chemins de sortie : `identify` les prend tels quels, `compress`
+    remonte à leur source par le manifeste.
+    """
+    wanted = set()
+    for item in _read_retry_report(report_path).get("meta_pending") or []:
+        if isinstance(item, dict) and item.get("output"):
+            wanted.add(item["output"])
+    return wanted
+
+
+def write_manifest_atomic(manifest_path: str, manifest: dict,
+                          lock=None) -> None:
+    """Écrit le manifeste d'un bloc : tmp + os.replace, jamais de fichier
+    tronqué si l'écriture est interrompue (Ctrl-C, disque plein)."""
+    if lock is None:
+        snapshot = dict(manifest)
+    else:
+        with lock:
+            snapshot = dict(manifest)
+    tmp_manifest = manifest_path + ".tmp"
+    with open(tmp_manifest, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f, indent=1, ensure_ascii=False)
+    os.replace(tmp_manifest, manifest_path)
+
+
+def find_orphans(src_root: str, out_root: str, manifest: dict):
+    """Copies de sortie sans source, et entrées de manifeste périmées.
+
+    Une copie appartient à une source du même dossier relatif et de même nom
+    sans extension (`Titre.ogg` ← `Titre.flac`, `Titre.mp3`…). Si aucun de ces
+    candidats n'existe, la source a disparu : la copie est orpheline.
+    """
+    orphan_copies: list = []
+    for dirpath, dirnames, filenames in os.walk(out_root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_dir = os.path.relpath(dirpath, out_root)
+        if rel_dir == ".":
+            rel_dir = ""
+        for fn in sorted(filenames):
+            stem, ext = os.path.splitext(fn)
+            if ext[1:].lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            alive = any(
+                os.path.exists(os.path.join(src_root, rel_dir, f"{stem}.{e}"))
+                for e in SUPPORTED_EXTENSIONS)
+            if not alive:
+                orphan_copies.append(os.path.join(rel_dir, fn) if rel_dir else fn)
+    orphan_entries = sorted(
+        rel_src for rel_src in manifest
+        if not os.path.exists(os.path.join(src_root, rel_src)))
+    return orphan_copies, orphan_entries
+
+
+def prune_outputs(src_root: str, out_root: str, manifest: dict,
+                  delete: bool = False) -> dict:
+    """Liste — et sur demande explicite supprime — les copies sans source.
+
+    Par défaut (`delete=False`, donc `--dry-run`) le dossier de sortie n'est
+    pas modifié du tout. Les suppressions ne visent que des chemins sous le
+    dossier de sortie ; les originaux ne sont jamais touchés.
+    """
+    copies, entries = find_orphans(src_root, out_root, manifest)
+    log(f"\nNettoyage : {len(copies)} copie(s) sans source, "
+        f"{len(entries)} entrée(s) de manifeste orpheline(s)")
+    for rel in copies[:50]:
+        log(f"    copie orpheline : {rel}")
+    if len(copies) > 50:
+        log(f"    … {len(copies) - 50} autre(s)")
+    for rel in entries[:50]:
+        log(f"    source disparue : {rel}")
+    if len(entries) > 50:
+        log(f"    … {len(entries) - 50} autre(s)")
+    if not delete:
+        if copies or entries:
+            log("    (rien supprimé : relancer avec --prune-delete)")
+        return {"copies": copies, "manifest_entries": entries,
+                "deleted": False}
+
+    out_real = os.path.realpath(out_root)
+    src_real = os.path.realpath(src_root)
+    removed = 0
+    for rel in copies:
+        path = os.path.realpath(os.path.join(out_root, rel))
+        if not path.startswith(out_real + os.sep) \
+                or path.startswith(src_real + os.sep):
+            continue                     # jamais hors du dossier de sortie
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError as e:
+            log(f"    (non supprimé : {rel} — {e})")
+    for rel in entries:
+        manifest.pop(rel, None)
+    write_manifest_atomic(os.path.join(out_root, MANIFEST_NAME), manifest)
+    log(f"    {removed} copie(s) supprimée(s), "
+        f"{len(entries)} entrée(s) retirée(s) du manifeste")
+    return {"copies": copies, "manifest_entries": entries, "deleted": True}
 
 
 # Le même morceau peut exister dans plusieurs formats dans un dossier
@@ -1195,9 +1302,15 @@ def cmd_compress(args) -> dict:
     retry_report = getattr(args, "retry_report", None)
     if retry_report:
         wanted = load_retry(retry_report, "compress")
+        # Les copies « année/genre manquants » du rapport précédent sont
+        # désignées par leur sortie : on remonte à leur source par le
+        # manifeste, pour les retenter sans relancer tout le dossier.
+        reverse = {out_rel: src_rel for src_rel, out_rel in manifest.items()}
+        pending_copies = load_pending_outputs(retry_report)
+        wanted.update(reverse[p] for p in pending_copies if p in reverse)
         files = [f for f in files if os.path.relpath(f[0], src_root) in wanted]
-        log(f"Reprise ciblée : {len(files)} fichier(s) en échec au passage "
-            "précédent")
+        log(f"Reprise ciblée : {len(files)} fichier(s) (échecs et copies aux "
+            "métadonnées incomplètes du passage précédent)")
         if not files:
             log("Rien à reprendre : plus aucun fichier du rapport en échec.")
             return {"out_root": out_root, "manifest": manifest,
@@ -1235,13 +1348,7 @@ def cmd_compress(args) -> dict:
     suspects_lock = threading.Lock()
 
     def save_manifest():
-        """Écrit le manifeste de façon atomique (tmp + rename)."""
-        with manifest_lock:
-            snapshot = dict(manifest)
-        tmp_manifest = manifest_path + ".tmp"
-        with open(tmp_manifest, "w", encoding="utf-8") as f:
-            json.dump(snapshot, f, indent=1, ensure_ascii=False)
-        os.replace(tmp_manifest, manifest_path)
+        write_manifest_atomic(manifest_path, manifest, manifest_lock)
 
     def process(job):
         """Convertit un fichier et renvoie (lignes à journaliser, compteur,
@@ -1391,9 +1498,10 @@ def cmd_compress(args) -> dict:
     # des morceaux).
     kept_run = 0
     last_save = time.monotonic()
+    saved_since = 0
 
     def finish(lines, counter, entry, failure):
-        nonlocal kept_run, last_save
+        nonlocal kept_run, last_save, saved_since
         if counter:
             stats[counter] += 1
         if counter == "kept":
@@ -1410,11 +1518,14 @@ def cmd_compress(args) -> dict:
         if entry:
             with manifest_lock:
                 manifest[entry[0]] = entry[1]
-            if time.monotonic() - last_save >= MANIFEST_SAVE_INTERVAL_S:
+            saved_since += 1
+            if saved_since >= MANIFEST_SAVE_EVERY \
+                    or time.monotonic() - last_save >= MANIFEST_SAVE_INTERVAL_S:
                 try:
                     save_manifest()
                 except OSError as e:
                     log(f"(manifeste non écrit : {e})")
+                saved_since = 0
                 last_save = time.monotonic()
 
     if jobs > 1:
@@ -1448,6 +1559,11 @@ def cmd_compress(args) -> dict:
         meta_list.append(os.path.relpath(dst, out_root))
 
     save_manifest()
+
+    prune = None
+    if getattr(args, "prune", False) or getattr(args, "prune_delete", False):
+        prune = prune_outputs(src_root, out_root, manifest,
+                              delete=getattr(args, "prune_delete", False))
 
     total_src = sum(os.path.getsize(os.path.join(src_root, r)) for r in manifest
                     if os.path.exists(os.path.join(src_root, r)))
@@ -1509,6 +1625,8 @@ def cmd_compress(args) -> dict:
         "meta_files": meta_list,
         "retry": bool(retry_report),
     }
+    if prune is not None:
+        report["prune"] = prune
     return {"out_root": out_root, "manifest": manifest, "report": report}
 
 
@@ -2026,9 +2144,12 @@ def cmd_identify(args, compress_result=None):
     retry_report = getattr(args, "retry_report", None)
     if retry_report:
         wanted = load_retry(retry_report, "identify")
+        # meta_pending du rapport : les copies dont l'année/le genre manquent,
+        # à redemander seules (un 503 ne coûte que ces champs).
+        wanted |= load_pending_outputs(retry_report)
         files = [f for f in files if os.path.relpath(f, out_root) in wanted]
-        log(f"\nReprise ciblée : {len(files)} copie(s) en échec au passage "
-            "précédent")
+        log(f"\nReprise ciblée : {len(files)} copie(s) (échecs et métadonnées "
+            "incomplètes du passage précédent)")
         if not files:
             log("Rien à reprendre : plus aucune copie du rapport en échec.")
             return None
@@ -2269,6 +2390,11 @@ def main():
                    help="fichiers encodés en parallèle (défaut : cœurs - 1)")
     p.add_argument("--only-newer", dest="only_newer", action="store_true",
                    help="ne traiter que les sources plus récentes que leur copie")
+    p.add_argument("--prune", action="store_true",
+                   help="lister les copies dont la source a disparu et les "
+                        "entrées de manifeste orphelines (rien n'est supprimé)")
+    p.add_argument("--prune-delete", dest="prune_delete", action="store_true",
+                   help="supprimer réellement ces copies (implique --prune)")
     p.add_argument("--dry-run", action="store_true")
 
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
@@ -2286,6 +2412,11 @@ def main():
                    help="fichiers encodés en parallèle (défaut : cœurs - 1)")
     p.add_argument("--only-newer", dest="only_newer", action="store_true",
                    help="ne traiter que les sources plus récentes que leur copie")
+    p.add_argument("--prune", action="store_true",
+                   help="lister les copies dont la source a disparu et les "
+                        "entrées de manifeste orphelines (rien n'est supprimé)")
+    p.add_argument("--prune-delete", dest="prune_delete", action="store_true",
+                   help="supprimer réellement ces copies (implique --prune)")
     p.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()

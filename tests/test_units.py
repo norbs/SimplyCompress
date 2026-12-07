@@ -836,11 +836,12 @@ def test_cache_sweep_forgets_stale_keys(tmp_path):
 # Relance : une copie existante est adoptée, le manifeste survit au passage
 # ---------------------------------------------------------------------------
 
-def _run_compress(src, out, report, monkeypatch):
+def _run_compress(src, out, report, monkeypatch, *extra):
     monkeypatch.setattr(sys, "argv",
                         ["simplyconvert.py", "compress", str(src),
                          "-o", str(out), "--jobs", "1",
-                         "--no-auto-volume", "--report", str(report)])
+                         "--no-auto-volume", "--report", str(report),
+                         *extra])
     sc.main()
     with open(str(report), encoding="utf-8") as f:
         return json.load(f)
@@ -878,14 +879,19 @@ def test_second_run_does_not_rewrite_existing_copies(tmp_path, monkeypatch):
     assert sorted(p.name for p in out.glob("*.ogg")) == sorted(stamps)
 
 
-def test_manifest_is_written_before_the_run_ends(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interval,every",
+                         [(0.0, 10 ** 9), (10 ** 9, 1)],
+                         ids=["par-intervalle", "par-nombre"])
+def test_manifest_is_written_before_the_run_ends(tmp_path, monkeypatch,
+                                                 interval, every):
     src = tmp_path / "Musique"
     out = tmp_path / "Musique_ogg"
     src.mkdir()
     out.mkdir()
     for i in range(2):
         _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
-    monkeypatch.setattr(sc, "MANIFEST_SAVE_INTERVAL_S", 0.0)
+    monkeypatch.setattr(sc, "MANIFEST_SAVE_INTERVAL_S", interval)
+    monkeypatch.setattr(sc, "MANIFEST_SAVE_EVERY", every)
     real = sc.convert_to_ogg
     seen = {}
 
@@ -943,3 +949,69 @@ def test_duplicate_format_loser_is_recorded_and_not_probed_again(tmp_path,
     # Seule la sonde de classement des doublons reste, sur le MP3 : le FLAC et
     # le doublon écarté sont reconnus par le manifeste, sans sonde de sortie.
     assert probes == [str(mp3)]
+
+
+# ---------------------------------------------------------------------------
+# Reprise ciblée étendue (meta_pending) et nettoyage --prune
+# ---------------------------------------------------------------------------
+
+def test_retry_report_accepts_pending_metadata_copies(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    report = tmp_path / "rapport.json"
+    _run_compress(src, out, report, monkeypatch)
+
+    retry = tmp_path / "retry.json"
+    retry.write_text(json.dumps({
+        "version": 1, "command": "compressidentify", "failures": [],
+        "meta_pending": [{"output": "01.ogg", "fields": ["year", "genre"],
+                          "next_try": 0, "attempts": 0}]}), encoding="utf-8")
+    assert sc.load_pending_outputs(str(retry)) == {"01.ogg"}
+
+    resumed = _run_compress(src, out, tmp_path / "reprise.json", monkeypatch,
+                            "--retry-report", str(retry))
+    # Seule la copie citée par meta_pending revient, ramenée à sa source : le
+    # reste du dossier n'est ni sondé ni réencodé.
+    assert resumed["summary"]["kept"] == 1
+    assert resumed["summary"]["converted"] == 0
+    assert resumed["retry"] is True
+
+
+def test_prune_lists_then_deletes_orphan_copies(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    report = tmp_path / "rapport.json"
+    _run_compress(src, out, report, monkeypatch)
+    assert sorted(p.name for p in out.glob("*.ogg")) == ["00.ogg", "01.ogg"]
+
+    (src / "01.wav").unlink()          # la source disparaît
+
+    listed = _run_compress(src, out, report, monkeypatch, "--prune")
+    assert listed["prune"] == {"copies": ["01.ogg"],
+                               "manifest_entries": ["01.wav"],
+                               "deleted": False}
+    # --dry-run par défaut : la copie orpheline est toujours là.
+    assert (out / "01.ogg").exists()
+    assert (out / "00.ogg").exists()
+
+    done = _run_compress(src, out, report, monkeypatch,
+                         "--prune", "--prune-delete")
+    assert done["prune"]["deleted"] is True
+    assert not (out / "01.ogg").exists()
+    assert (out / "00.ogg").exists()          # la copie vivante reste
+    assert (src / "00.wav").exists()          # aucun original touché
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), encoding="utf-8") as f:
+        manifest = json.load(f)
+    assert manifest == {"00.wav": "00.ogg"}
+
+    again = _run_compress(src, out, report, monkeypatch, "--prune")
+    assert again["prune"] == {"copies": [], "manifest_entries": [],
+                              "deleted": False}
