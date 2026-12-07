@@ -428,3 +428,38 @@ def test_lookup_cache_key_follows_the_file(tmp_path):
     assert cache.get(str(src)) is not None
     os.utime(str(src), (1, 1))
     assert cache.get(str(src)) is None
+
+
+# ---------------------------------------------------------------------------
+# Clé AcoustID : hors dépôt, résolue dans un ordre fixe
+# ---------------------------------------------------------------------------
+
+def test_acoustid_key_resolution_order(tmp_path, monkeypatch):
+    """Env > acoustid.key du script > ~/.music_compress > clé de démo.
+
+    Les valeurs sont factices : le dépôt est public, la vraie clé n'y est
+    jamais et ce test ne doit pas en dépendre.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(sc, "SCRIPT_DIR", str(tmp_path))
+    monkeypatch.setattr(sc.os.path, "expanduser", lambda p: str(home))
+    monkeypatch.delenv("ACOUSTID_CLIENT_KEY", raising=False)
+
+    # Aucune source : repli sur la clé de démonstration.
+    assert sc.resolve_acoustid_client() == sc.ACOUSTID_DEMO_CLIENT
+
+    # ~/.music_compress/acoustid.key, quand le dossier du script n'en a pas.
+    home_key = home / ".music_compress" / "acoustid.key"
+    home_key.parent.mkdir(parents=True)
+    home_key.write_text("cle-maison-factice\n", encoding="utf-8")
+    assert sc.resolve_acoustid_client() == "cle-maison-factice"
+
+    # acoustid.key à côté du script gagne, et seule la première ligne compte.
+    (tmp_path / "acoustid.key").write_text("cle-script-factice\nligne-ignoree\n",
+                                           encoding="utf-8")
+    assert sc.resolve_acoustid_client() == "cle-script-factice"
+
+    # La variable d'environnement gagne sur les deux fichiers.
+    monkeypatch.setenv("ACOUSTID_CLIENT_KEY", "cle-env-factice")
+    assert sc.resolve_acoustid_client() == "cle-env-factice"
