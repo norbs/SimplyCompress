@@ -752,6 +752,22 @@ def test_cover_cache_serves_the_next_copy_without_a_request(tmp_path,
     assert sc.fetch_cover("gid-1", str(cover_dir)) == b"\xff\xd8jpeg"
 
 
+@pytest.mark.parametrize("command", ["compress", "compressidentify",
+                                      "identify"])
+def test_missing_output_is_a_clear_error(tmp_path, monkeypatch, command):
+    """Sans -o, chaque commande s'arrête sur un message, pas sur un TypeError.
+
+    `sys.exit("texte")` met le texte dans SystemExit.code : l'interpréteur en
+    fait un code 1 en l'affichant sur stderr.
+    """
+    monkeypatch.setattr(sys, "argv", ["simplyconvert.py", command,
+                                      str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        sc.main()
+    assert isinstance(exc.value.code, str)      # message, pas un code de succès
+    assert command in exc.value.code and "-o/--output" in exc.value.code
+
+
 def test_placeholder_genre_is_never_used():
     """« Inconnu » n'est ni repris de la source ni écrit depuis MusicBrainz."""
     assert sc.is_placeholder_genre("Inconnu")

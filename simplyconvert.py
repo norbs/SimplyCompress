@@ -1146,6 +1146,10 @@ def _walk_meta_files(root: str, out_root: str):
 
 
 def cmd_compress(args) -> dict:
+    if not args.output:
+        sys.exit(f"{getattr(args, 'cmd', 'compress')} : précisez le dossier de "
+                 "sortie avec -o/--output (les copies y sont écrites ; les "
+                 "originaux ne sont jamais modifiés).")
     src_root = os.path.abspath(args.source)
     out_root = os.path.abspath(args.output)
     # Avant toute écriture : dossiers cohérents (point 5).
