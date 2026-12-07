@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -472,9 +473,10 @@ def test_acoustid_key_resolution_order(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 class _FlakyHandler(BaseHTTPRequestHandler):
-    """Répond 503 aux `fail_times` premières requêtes, puis 200 en JSON."""
+    """503 les `fail_times` premières requêtes, puis `status` (200 = JSON)."""
 
     fail_times = 0
+    status = 200
     calls = 0
 
     def do_GET(self):                # noqa: N802 - nom imposé par le module
@@ -483,6 +485,11 @@ class _FlakyHandler(BaseHTTPRequestHandler):
         if cls.calls <= cls.fail_times:
             self.send_response(503)
             self.send_header("Retry-After", "0")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if cls.status != 200:
+            self.send_response(cls.status)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -502,9 +509,10 @@ def flaky_server():
     """Serveur HTTP sur 127.0.0.1 — aucun accès au réseau réel."""
     started = []
 
-    def start(fail_times=0):
+    def start(fail_times=0, status=200):
         handler = type("Handler", (_FlakyHandler,),
-                       {"fail_times": fail_times, "calls": 0})
+                       {"fail_times": fail_times, "calls": 0,
+                        "status": status})
         srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         started.append(srv)
@@ -570,3 +578,49 @@ def test_lookup_cache_backs_off_between_two_retries(tmp_path):
     assert saved["meta_attempts"] == 1
     assert sc.meta_retry_due(saved) is False      # repoussée d'une heure
     assert sc.meta_retry_due(saved, now=saved["meta_next_try"] + 1) is True
+
+
+def test_404_is_not_retried_and_does_not_trip_the_breaker(flaky_server,
+                                                         fast_retries):
+    """Une réponse définitive n'est ni une panne ni un motif de disjoncteur."""
+    srv, handler = flaky_server(status=404)
+    url = f"http://127.0.0.1:{srv.server_port}/release-group/abc/front-250"
+    with pytest.raises(OSError):
+        sc.http_get_json(url)
+    assert handler.calls == 1                  # une seule tentative
+    assert sc.BREAKER.fails == {} and sc.BREAKER.open_until == {}
+    with pytest.raises(OSError):               # l'hôte reste joignable
+        sc.http_get_json(url)
+    assert handler.calls == 2
+
+
+def test_breaker_allows_a_single_probe_after_the_cooldown(flaky_server,
+                                                          fast_retries):
+    srv, handler = flaky_server(fail_times=10 ** 6)
+    host = f"127.0.0.1:{srv.server_port}"
+    url = f"http://{host}/ws/2/release-group/abc"
+    with pytest.raises(OSError):
+        sc.http_get_json(url)                  # cycle raté → hôte coupé
+    assert host in sc.BREAKER.open_until
+    before = handler.calls
+
+    # Fenêtre écoulée (simulée) : une sonde unique passe, pas un cycle entier.
+    sc.BREAKER.open_until[host] = time.monotonic() - 1
+    with pytest.raises(sc.CircuitOpen):
+        sc.http_get_json(url)
+    assert handler.calls == before + 1
+    assert sc.BREAKER.open_until[host] > time.monotonic()   # recoupé aussitôt
+
+
+def test_retagging_replaces_the_cache_key(tmp_path):
+    """Retaguer change taille/mtime : l'ancienne entrée ne doit pas rester."""
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    cache = sc.LookupCache(str(tmp_path / "cache.json"))
+    cache.put(str(src), {"title": "T", "year": "", "genre": ""})
+    old_key = cache.key(str(src))
+
+    src.write_bytes(b"xx")                     # la copie est retaguée
+    cache.put(str(src), {"title": "T", "year": "1985"}, drop_key=old_key)
+    assert len(cache.data) == 1                # pas de doublon de clé
+    assert cache.get(str(src))["year"] == "1985"

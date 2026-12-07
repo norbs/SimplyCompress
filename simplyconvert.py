@@ -553,11 +553,17 @@ class LookupCache(RgCache):
             record = self.data.get(self.key(src))
             return record if isinstance(record, dict) else None
 
-    def put(self, src: str, record: dict):
+    def put(self, src: str, record: dict, *, drop_key: str = ""):
         with self.lock:
             stored = dict(record)
             stored["at"] = int(time.time())
-            self.data[self.key(src)] = stored
+            key = self.key(src)
+            self.data[key] = stored
+            # Une copie retaguée change de taille/mtime : sa clé change, et
+            # l'ancienne entrée ne serait plus jamais retrouvée (elle ne
+            # pourrirait dans le cache que jusqu'à la purge des 30 jours).
+            if drop_key and drop_key != key:
+                self.data.pop(drop_key, None)
             self.dirty = True
 
 
@@ -1796,6 +1802,9 @@ def cmd_identify(args, compress_result=None):
         log(f"  [{i}/{len(pending)}] {name}")
         t0 = time.monotonic()
         cached = lookup_cache.get(path)
+        # Clé d'avant taggage : audio.save() change taille et mtime, donc
+        # l'entrée écrite ensuite porte une autre clé (voir drop_key plus bas).
+        cache_key = lookup_cache.key(path)
         if cached is not None:
             # Déjà identifié lors d'une exécution précédente : ni empreinte ni
             # requête AcoustID/MusicBrainz (la pochette, elle, n'est pas mise
@@ -1908,7 +1917,7 @@ def cmd_identify(args, compress_result=None):
         # que audio.save() et set_cover viennent de changer. Sinon l'entrée est
         # caduque au run suivant et les champs manquants repartent pour une
         # empreinte et une requête AcoustID au lieu d'une simple reprise.
-        lookup_cache.put(path, entry)
+        lookup_cache.put(path, entry, drop_key=cache_key)
         log(f"      « {title} » — {artist}" + (f" — {album} ({year})" if album else "")
             + (f" — {genre}" if genre else "")
             + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
