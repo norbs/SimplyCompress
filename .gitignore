@@ -3,3 +3,7 @@ __pycache__/
 .simplyplay_manifest.json
 .simplyconvert_rg_cache.json
 gui.json
+report.json
+.simplyconvert_report.json
+*.bad
+acoustid.key

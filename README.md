@@ -33,7 +33,12 @@ premier plan.
 
 One window: source folder, output folder, mode, bitrate, cores, auto-volume,
 dry-run — and an **APPLIQUER** button with a live log, a progress bar and an
-**ANNULER** button. Les réglages (dossiers, mode, débit, cœurs, options) sont
+**ANNULER** button. Pendant un traitement : compteur, rythme (s/piste) et
+temps restant estimé, dernier fichier terminé, erreurs colorées dans le
+journal. Après : **OUVRIR LE DOSSIER** pour la sortie, et **RÉESSAYER LES
+ÉCHECS** qui ne relance que les fichiers ratés (via le rapport du moteur).
+Fermer la fenêtre pendant un traitement demande confirmation. Les réglages
+(dossiers, mode, débit, cœurs, options) sont
 mémorisés dans `gui.json`, à côté du script (fichier local, ignoré par git ; si
 ce dossier n'est pas inscriptible, dans `~/.music_compress/gui.json`), et
 rechargés au lancement — sauf si le dossier source mémorisé n'existe plus :
@@ -63,7 +68,37 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 - les analyses ReplayGain et les identifications sont mises en cache dans le
   dossier de sortie (`.simplyconvert_rg_cache.json`,
   `.simplyconvert_lookup_cache.json`) : relancer ne rejoue ni l'analyse ni les
-  requêtes AcoustID/MusicBrainz déjà faites.
+  requêtes AcoustID/MusicBrainz déjà faites. Caches versionnés, fusionnés
+  entre exécutions simultanées ; un fichier illisible est conservé en `.bad`
+  au lieu d'être vidé en silence, et les identifications de plus de 30 jours
+  sont oubliées.
+- une sortie déjà présente n'est **pas** crue sur parole : une copie vide,
+  tronquée ou d'une autre durée est refaite (sinon une piste manquante
+  passerait pour convertie à chaque reprise).
+- garde-fous avant le premier fichier : une sortie égale à la source, ou à
+  l'intérieur d'elle (et l'inverse), est refusée ; l'espace disque nécessaire
+  est estimé et comparé au libre avant de démarrer.
+- `--report FICHIER` — rapport JSON de fin (résumé, espace gagné, doublons
+  sautés, liste des échecs avec leur raison). Par défaut :
+  `<sortie>/.simplyconvert_report.json`.
+- `--retry-report FICHIER` — ne retraite que les fichiers en échec de ce
+  rapport, au lieu de toute la bibliothèque.
+
+## Clé AcoustID (identification)
+
+`identify` interroge [AcoustID](https://acoustid.org/new-application), qui
+identifie une application par une clé. Comme dans l'app SimplyPlay, cette clé
+**n'est pas dans le dépôt** : un dépôt public en donnerait la propriété à ses
+lecteurs, sans possibilité de rotation. Elle est lue au démarrage, dans cet
+ordre :
+
+1. la variable d'environnement `ACOUSTID_CLIENT_KEY` ;
+2. `acoustid.key` à côté du script (une ligne, ignoré par git) ;
+3. `~/.music_compress/acoustid.key` (si le dossier du script est en lecture
+   seule).
+
+Sans aucune des trois, la clé de démonstration d'AcoustID est utilisée : elle
+fonctionne, mais elle est partagée et limitée en débit.
 
 ## Tests
 

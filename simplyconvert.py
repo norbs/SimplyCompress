@@ -88,8 +88,43 @@ CLIP_GUARD = 0.98                # peak headroom after amplification
 # a 160k one. Constrained VBR is what actually hits 128.
 DEFAULT_BITRATE_KBPS = 128
 
-ACOUSTID_CLIENT = "cSpUJKpD"     # same client key as the app
+# AcoustID application key (the `client` parameter) — same rule as the Android
+# app: it is NOT in the repository. A key committed to a public repository
+# belongs to whoever reads it and cannot be rotated without a release.
+# Resolved once at startup, first hit wins:
+#   $ACOUSTID_CLIENT_KEY
+#   acoustid.key next to this script (gitignored, one line)
+#   ~/.music_compress/acoustid.key (script folder read-only)
+# Without any of them the AcoustID demo key is used: it works, but it is
+# shared with every other demo user and rate-limited.
+ACOUSTID_DEMO_CLIENT = "cSpUJKpD"
 ACOUSTID_URL = "https://api.acoustid.org/v2/lookup"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _read_key_file(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.readline().strip()
+    except OSError:
+        return ""
+
+
+def resolve_acoustid_client() -> str:
+    """AcoustID client key: environment first, then the gitignored key files."""
+    key = os.environ.get("ACOUSTID_CLIENT_KEY", "").strip()
+    if key:
+        return key
+    for path in (os.path.join(SCRIPT_DIR, "acoustid.key"),
+                 os.path.join(os.path.expanduser("~"), ".music_compress",
+                              "acoustid.key")):
+        key = _read_key_file(path)
+        if key:
+            return key
+    return ACOUSTID_DEMO_CLIENT
+
+
+ACOUSTID_CLIENT = resolve_acoustid_client()
 DURATION_SLACK_SEC = 5           # duration-consistent candidates win
 FINGERPRINT_SECONDS = 120        # fpcalc default analysis length
 MB_UA = "SimplyConvert/1.0 (https://github.com/norbs/SimplyPlay)"
@@ -98,6 +133,9 @@ MB_RATE_LIMIT_SEC = 1.1
 MANIFEST_NAME = ".simplyplay_manifest.json"
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
 LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
+# Rapport de fin (résumé + liste des échecs) : sert au GUI pour proposer de
+# reprendre les seuls fichiers ratés, et à SimplyPlay pour lire un état.
+REPORT_NAME = ".simplyconvert_report.json"
 
 # Cover-art scratch files land in the OS temp dir (not a hardcoded /tmp —
 # that path does not exist on Windows).
@@ -175,11 +213,132 @@ def duration_seconds(probe: dict) -> int:
         return 0
 
 
-def destination_exists(out_dir: str, stem: str) -> bool:
-    """True when "Title.ogg" (previous conversion or copy of the original)
-    already occupies the output name — the file must be skipped, never
-    suffixed into a Title-2.ogg duplicate."""
-    return os.path.exists(os.path.join(out_dir, f"{stem}.ogg"))
+def _mutagen_duration(path: str) -> float:
+    """Durée lue par mutagen (0.0 quand ce n'est pas un audio lisible)."""
+    try:
+        mf = MutagenFile(path)
+    except (MutagenError, OSError, TypeError, AttributeError):
+        return 0.0
+    try:
+        return float(getattr(getattr(mf, "info", None), "length", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def output_problem(path: str, expected: float = 0.0) -> str:
+    """Pourquoi une copie déjà présente n'est pas utilisable ('' : saine).
+
+    « La destination existe donc c'est fait » est le pivot de la reprise : un
+    fichier vide, tronqué par un disque plein ou d'une autre durée y ferait
+    passer une piste manquante pour convertie, définitivement et sans un mot.
+    La copie est donc vérifiée avant d'être considérée comme acquise.
+    """
+    try:
+        if os.path.getsize(path) == 0:
+            return "fichier vide"
+    except OSError as e:
+        return f"illisible ({e.strerror})"
+    seconds = _mutagen_duration(path)
+    if seconds <= 0:
+        return "aucun flux audio lisible"
+    if expected > 0 and abs(seconds - expected) > max(2.0, expected * 0.01):
+        return f"durée incohérente ({seconds:.0f} s au lieu de {expected:.0f} s)"
+    return ""
+
+
+def guard_paths(src_root: str, out_root: str) -> None:
+    """Refuse les dossiers qui abîmeraient la bibliothèque.
+
+    Une sortie DANS la source (ou l'inverse) et une sortie égale à la source
+    sont deux fautes de frappe de trois secondes : la deuxième exécution
+    reconvertirait ses propres .ogg, ou écraserait les originaux. Mieux vaut
+    s'arrêter avant le premier fichier que remplir un disque.
+    """
+    if not os.path.isdir(src_root):
+        sys.exit(f"Dossier source introuvable : {src_root}")
+    if os.path.islink(src_root):
+        log(f"(attention : {src_root} est un lien symbolique vers "
+            f"{os.path.realpath(src_root)})")
+    src_real = os.path.realpath(src_root)
+    out_real = os.path.realpath(out_root)
+    if src_real == out_real:
+        sys.exit("Le dossier de sortie est le dossier source : les copies "
+                 "écraseraient les originaux.")
+    if out_real.startswith(src_real + os.sep):
+        sys.exit(f"Le dossier de sortie ({out_root}) est à l'intérieur du "
+                 f"dossier source ({src_root}) : la prochaine exécution "
+                 "reconvertirait ses propres copies. Choisissez un dossier "
+                 "voisin.")
+    if src_real.startswith(out_real + os.sep):
+        sys.exit(f"Le dossier source ({src_root}) est à l'intérieur du dossier "
+                 f"de sortie ({out_root}) : copies et originaux se "
+                 "mélangeraient.")
+
+
+def estimate_output_bytes(files, out_root: str) -> int:
+    """Estimation volontairement pessimiste de l'espace à écrire.
+
+    Sans perte : 128 kbps contre ~800-1000 kbps pour du FLAC, soit ~15 % ; on
+    retient 30 % pour garder une marge. Avec perte : la copie n'est écrite que
+    si elle est plus petite, donc au pire la taille de la source. Les pistes
+    dont la sortie existe déjà ne coûtent rien.
+    """
+    total = 0
+    for src, rel_dir, stem, ext in files:
+        try:
+            size = os.path.getsize(src)
+        except OSError:
+            continue
+        if os.path.exists(os.path.join(out_root, rel_dir, f"{stem}.ogg")):
+            continue
+        # Sans perte : ~15 % en pratique, 30 % retenus. Avec perte : la copie
+        # peut être plus grosse que l'original (il est alors recopié tel quel),
+        # donc on compte la taille pleine.
+        total += size * 3 // 10 if ext in LOSSLESS_EXTENSIONS else size
+    return total
+
+
+def check_free_space(out_root: str, needed: int,
+                     margin: int = 50 * 1024 * 1024) -> None:
+    """Refuse de démarrer s'il n'y a manifestement pas la place."""
+    try:
+        free = shutil.disk_usage(out_root).free
+    except OSError:
+        return
+    if needed + margin > free:
+        sys.exit(f"Espace insuffisant dans {out_root} : ~{needed // (1024 * 1024)}"
+                 f" Mo à écrire, {free // (1024 * 1024)} Mo libres.")
+    log(f"Espace : ~{needed // (1024 * 1024)} Mo à écrire, "
+        f"{free // (1024 * 1024)} Mo libres.")
+
+
+def write_report(path: str, report: dict) -> None:
+    """Écrit le rapport JSON (atomique : jamais de fichier à moitié écrit)."""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"(rapport non écrit : {e})")
+
+
+def load_retry(report_path: str, stage: str) -> set:
+    """Chemins à reprendre : les échecs d'un rapport précédent, même étape."""
+    try:
+        with open(report_path, encoding="utf-8") as f:
+            report = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f"Rapport de reprise illisible ({report_path}) : {e}")
+    wanted = set()
+    for item in report.get("failures") or []:
+        if not isinstance(item, dict) or item.get("stage") != stage:
+            continue
+        key = item.get("output") if stage == "identify" else item.get("source")
+        if key:
+            wanted.add(key)
+    return wanted
 
 
 # Le même morceau peut exister dans plusieurs formats dans un dossier
@@ -260,16 +419,55 @@ def default_jobs() -> int:
 # ----------------------------------------------------------------------------
 
 class RgCache:
-    def __init__(self, path: str):
+    """Cache JSON des analyses ReplayGain, robuste aux exécutions parallèles.
+
+    - enveloppe versionnée `{"version": 1, "entries": …}` (l'ancien format
+      plat reste lisible) ;
+    - un fichier illisible est mis de côté en `.bad` au lieu d'être vidé en
+      silence (on saura pourquoi le cache ne sert plus) ;
+    - à l'écriture, les entrées écrites entre-temps par une autre instance
+      sont fusionnées au lieu d'être écrasées ;
+    - purge optionnelle des entrées trop vieilles (`max_age_days`).
+    """
+
+    VERSION = 1
+    MAX_AGE_DAYS = 30
+
+    def __init__(self, path: str, max_age_days=None):
         self.path = path
-        try:
-            with open(path, encoding="utf-8") as f:
-                self.data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            self.data = {}
+        self.max_age_days = max_age_days
+        self.data: dict = {}
+        self.error = ""
         self.dirty = False
         # Plusieurs encodages en parallèle lisent et écrivent le cache.
         self.lock = threading.Lock()
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError) as e:
+            self._quarantine(e)
+            return
+        if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+            self.data = raw["entries"]
+        elif isinstance(raw, dict):
+            self.data = raw          # ancien format plat : repris tel quel
+        else:
+            self._quarantine(ValueError("format inattendu"))
+
+    def _quarantine(self, reason) -> None:
+        """Met un cache illisible de côté : rien n'est perdu sans trace."""
+        bad = self.path + ".bad"
+        try:
+            os.replace(self.path, bad)
+            self.error = f"cache illisible, conservé en {os.path.basename(bad)}"
+        except OSError:
+            self.error = (f"cache illisible "
+                          f"({reason.__class__.__name__}), ignoré")
 
     def key(self, src: str) -> str:
         st = os.stat(src)
@@ -281,17 +479,45 @@ class RgCache:
 
     def put(self, src: str, gain: float, peak: float):
         with self.lock:
-            self.data[self.key(src)] = {"gain": round(gain, 6), "peak": round(peak, 6)}
+            self.data[self.key(src)] = {"gain": round(gain, 6),
+                                        "peak": round(peak, 6),
+                                        "at": int(time.time())}
             self.dirty = True
+
+    def _prune(self, entries: dict) -> dict:
+        if not self.max_age_days:
+            return entries
+        limit = time.time() - self.max_age_days * 86400
+        return {k: v for k, v in entries.items()
+                if not isinstance(v, dict) or float(v.get("at") or limit) >= limit}
 
     def save(self):
         with self.lock:
             if not self.dirty:
                 return
+            entries = self.data
+            # Fusion : une autre instance a pu écrire depuis notre chargement
+            # (deux GUI ouverts) — ses entrées ne doivent pas disparaître.
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    disk = json.load(f)
+                disk_entries = disk.get("entries") if isinstance(disk, dict) else None
+            except (OSError, json.JSONDecodeError):
+                disk_entries = None
+            if isinstance(disk_entries, dict):
+                merged = dict(disk_entries)
+                merged.update(entries)
+                entries = merged
+            entries = self._prune(entries)
             tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f)
-            os.replace(tmp, self.path)
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"version": self.VERSION, "entries": entries}, f)
+                os.replace(tmp, self.path)
+            except OSError as e:
+                self.error = f"cache non écrit : {e}"
+                return
+            self.data = entries
             self.dirty = False
 
 
@@ -300,7 +526,11 @@ class LookupCache(RgCache):
     taille, mtime) : l'empreinte et les requêtes AcoustID/MusicBrainz ne sont
     pas rejouées. Les pochettes ne sont pas stockées (trop lourdes en JSON),
     seul l'identifiant de groupe l'est, pour la retélécharger au besoin.
+    Les entrées non réutilisées depuis MAX_AGE_DAYS sont oubliées au passage.
     """
+
+    def __init__(self, path: str):
+        super().__init__(path, max_age_days=RgCache.MAX_AGE_DAYS)
 
     def get(self, src: str):
         with self.lock:
@@ -309,7 +539,9 @@ class LookupCache(RgCache):
 
     def put(self, src: str, record: dict):
         with self.lock:
-            self.data[self.key(src)] = record
+            stored = dict(record)
+            stored["at"] = int(time.time())
+            self.data[self.key(src)] = stored
             self.dirty = True
 
 
@@ -764,6 +996,8 @@ def _walk_meta_files(root: str, out_root: str):
 def cmd_compress(args) -> dict:
     src_root = os.path.abspath(args.source)
     out_root = os.path.abspath(args.output)
+    # Avant toute écriture : dossiers cohérents (point 5).
+    guard_paths(src_root, out_root)
     os.makedirs(out_root, exist_ok=True)
     # Un « .ogg.part » laissé par une exécution interrompue (annulation depuis
     # le GUI, Ctrl-C) ne doit pas rester dans l'arbre de sortie : le fichier
@@ -776,6 +1010,8 @@ def cmd_compress(args) -> dict:
                 except OSError:
                     pass
     rg_cache = RgCache(os.path.join(out_root, RG_CACHE_NAME))
+    if rg_cache.error:
+        log(f"(ReplayGain : {rg_cache.error})")
     manifest_path = os.path.join(out_root, MANIFEST_NAME)
     try:
         with open(manifest_path, encoding="utf-8") as f:
@@ -785,12 +1021,27 @@ def cmd_compress(args) -> dict:
 
     t_start = time.monotonic()
     files = list(walk_library(src_root, out_root))
+    # Reprise ciblée : ne retraiter que les échecs du rapport précédent.
+    retry_report = getattr(args, "retry_report", None)
+    if retry_report:
+        wanted = load_retry(retry_report, "compress")
+        files = [f for f in files if os.path.relpath(f[0], src_root) in wanted]
+        log(f"Reprise ciblée : {len(files)} fichier(s) en échec au passage "
+            "précédent")
+        if not files:
+            log("Rien à reprendre : plus aucun fichier du rapport en échec.")
+            return {"out_root": out_root, "manifest": manifest,
+                    "report": {"version": 1,
+                               "command": getattr(args, "cmd", "compress"),
+                               "source": src_root, "output": out_root,
+                               "summary": {}, "failures": []}}
     jobs = max(1, min(int(getattr(args, "jobs", default_jobs()) or 1),
                       os.cpu_count() or 1))
     log(f"{len(files)} fichier(s) audio à traiter (auto-volume={'on' if args.auto_volume else 'off'}, "
         f"{args.bitrate} kbps, "
         f"{'vitesse maximale' if getattr(args, 'fast', False) else 'priorité basse'}, "
         f"{jobs} encodage(s) en parallèle)")
+    check_free_space(out_root, estimate_output_bytes(files, out_root))
 
     # Même morceau dans plusieurs formats (« Titre.flac » + « Titre.mp3 ») :
     # une seule conversion, la source la plus fidèle. Les autres sont sautées
@@ -809,6 +1060,9 @@ def cmd_compress(args) -> dict:
             pass
 
     manifest_lock = threading.Lock()
+    failures: list = []
+    suspects: list = []
+    suspects_lock = threading.Lock()
 
     def process(job):
         """Convertit un fichier et renvoie (lignes à journaliser, compteur,
@@ -825,21 +1079,27 @@ def cmd_compress(args) -> dict:
         if src in same_track:
             lines.append(f"{tag} même morceau déjà pris en meilleure qualité "
                          f"({os.path.basename(same_track[src])}), sauté : {rel_src}")
-            return lines, "same_track", None
+            return lines, "same_track", None, None
 
         # Idempotency: an existing, non-stale output wins.
         existing = manifest.get(rel_src)
-        if existing and os.path.exists(os.path.join(out_root, existing)) \
-                and os.path.getmtime(os.path.join(out_root, existing)) >= os.path.getmtime(src):
-            return lines, "kept", None
+        if existing:
+            existing_path = os.path.join(out_root, existing)
+            if os.path.exists(existing_path) \
+                    and os.path.getmtime(existing_path) >= os.path.getmtime(src) \
+                    and not output_problem(existing_path):
+                return lines, "kept", None, None
 
         # Per-track wall time: everything for this file counts (probe,
         # ReplayGain analysis, encode, tag copy).
         t0 = time.monotonic()
         probe = ffprobe_json(src)
         if not probe:
+            reason = "fichier illisible (aucun flux audio détecté)"
             lines.append(f"{tag} illisible, ignoré : {rel_src}")
-            return lines, "failed", None
+            return lines, "failed", None, {"source": rel_src, "output": None,
+                                           "stage": "compress",
+                                           "reason": reason}
         lossless = is_lossless(src, ext, probe)
 
         # No bitrate pre-filter, like the app: encode, then let the size gate
@@ -849,13 +1109,29 @@ def cmd_compress(args) -> dict:
         # lands. The manifest and the destination guard keep repeat runs
         # from re-encoding what was already decided.
 
-        # Destination guard: "Title.ogg" (previous conversion) or a previous
-        # copy of the original under its own extension already there? Skip —
-        # never write a Title-2.ogg / Title-2.mp3 duplicate.
-        if destination_exists(out_dir, stem) or os.path.exists(
-                os.path.join(out_dir, f"{stem}.{ext}")):
+        # Destination guard: « Titre.ogg » (conversion précédente) ou copie
+        # précédente sous sa propre extension. Une copie VIDE, tronquée ou
+        # d'une autre durée ne compte pas : elle est refaite — sinon une piste
+        # manquante passerait pour convertie à chaque reprise, pour toujours.
+        expected = float(duration_seconds(probe) or 0)
+        healthy = None
+        for name in (f"{stem}.ogg", f"{stem}.{ext}"):
+            candidate = os.path.join(out_dir, name)
+            if not os.path.exists(candidate):
+                continue
+            problem = output_problem(candidate, expected)
+            if problem:
+                lines.append(f"{tag} sortie suspecte ({problem}), reconvertie : "
+                             f"{rel_src}")
+                with suspects_lock:
+                    suspects.append({"source": rel_src,
+                                     "output": os.path.relpath(candidate, out_root),
+                                     "reason": problem})
+                break
+            healthy = candidate
+        if healthy:
             lines.append(f"{tag} destination déjà présente, sauté : {rel_src}")
-            return lines, "dest_exists", None
+            return lines, "dest_exists", None, None
 
         # ReplayGain analysis (cached) — feeds the tags written on the copy.
         rg = None
@@ -881,7 +1157,9 @@ def cmd_compress(args) -> dict:
             lines.append(f"      échec : {e}")
             if os.path.exists(tmp):
                 os.remove(tmp)
-            return lines, "failed", None
+            return lines, "failed", None, {"source": rel_src, "output": None,
+                                           "stage": "compress",
+                                           "reason": str(e)}
 
         # Size gate: lossy copies must be smaller, like the app — and when
         # the result would be bigger, the ORIGINAL is copied as-is to the
@@ -893,7 +1171,8 @@ def cmd_compress(args) -> dict:
             shutil.copy2(src, copy_dst)
             lines.append(f"      résultat plus gros que l'original — original copié "
                          f"({os.path.getsize(src) // 1024} ko)")
-            return lines, "copied", (rel_src, os.path.relpath(copy_dst, out_root))
+            return (lines, "copied",
+                    (rel_src, os.path.relpath(copy_dst, out_root)), None)
 
         final = tmp[:-len(".part")]
         os.replace(tmp, final)
@@ -902,13 +1181,17 @@ def cmd_compress(args) -> dict:
                      f"({os.path.getsize(src) // 1024} → {new_size // 1024} ko, "
                      f"{'-' if saved >= 0 else '+'}{abs(saved) // 1024} ko, "
                      f"{time.monotonic() - t0:.1f} s)")
-        return lines, "converted", (rel_src, os.path.relpath(final, out_root))
+        return (lines, "converted",
+                (rel_src, os.path.relpath(final, out_root)), None)
 
-    def finish(lines, counter, entry):
+    def finish(lines, counter, entry, failure):
         for line in lines:
             log(line)
         if counter:
             stats[counter] += 1
+        if failure:
+            with manifest_lock:
+                failures.append(failure)
         if entry:
             with manifest_lock:
                 manifest[entry[0]] = entry[1]
@@ -960,7 +1243,42 @@ def cmd_compress(args) -> dict:
                 f"(liste tronquée aux 50 premiers) ->\n    "
                 + "\n    ".join(shown))
 
-    return {"out_root": out_root, "manifest": manifest}
+    if suspects:
+        log(f"\n{len(suspects)} sortie(s) suspecte(s) reconvertie(s) :")
+        for item in suspects[:20]:
+            log(f"    {item['output']} — {item['reason']}")
+
+    if failures:
+        shown = failures[:50]
+        log(f"\nÉchecs : {len(failures)}")
+        for item in shown:
+            log(f"    {item['source'] or item['output']} — {item['reason']}")
+        if len(failures) > len(shown):
+            log(f"    … {len(failures) - len(shown)} autre(s), voir le rapport")
+        log("    (reprendre uniquement ceux-là : --retry-report <rapport>)")
+
+    # Rapport de fin : le résumé, la liste des échecs et les doublons sautés,
+    # lisibles par le GUI (bouton « réessayer ») comme par SimplyPlay.
+    report = {
+        "version": 1,
+        "command": getattr(args, "cmd", "compress"),
+        "source": src_root,
+        "output": out_root,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "elapsed_s": round(elapsed, 1),
+        "summary": dict(stats),
+        "space": {"source_bytes": total_src, "output_bytes": total_out,
+                  "saved_bytes": total_src - total_out},
+        "failures": failures,
+        "suspect_outputs": suspects,
+        "skipped_duplicates": [
+            {"source": os.path.relpath(src, src_root),
+             "kept": os.path.relpath(keeper, src_root)}
+            for src, keeper in sorted(same_track.items())],
+        "meta_files": meta_list,
+        "retry": bool(retry_report),
+    }
+    return {"out_root": out_root, "manifest": manifest, "report": report}
 
 
 # ----------------------------------------------------------------------------
@@ -1277,6 +1595,18 @@ def cmd_identify(args, compress_result=None):
         log("(manifeste absent ou vide — identification de toutes les copies "
             "Ogg/Opus trouvées dans le dossier de sortie)")
     # Offline short-circuit (mirror of Track.needsIdentification): a copy
+    # Reprise ciblée : ne retraiter que les copies en échec du rapport
+    # précédent (le GUI réutilise son rapport pour le bouton « réessayer »).
+    retry_report = getattr(args, "retry_report", None)
+    if retry_report:
+        wanted = load_retry(retry_report, "identify")
+        files = [f for f in files if os.path.relpath(f, out_root) in wanted]
+        log(f"\nReprise ciblée : {len(files)} copie(s) en échec au passage "
+            "précédent")
+        if not files:
+            log("Rien à reprendre : plus aucune copie du rapport en échec.")
+            return None
+
     # that already carries artist/title/album/year/genre needs nothing from
     # the network. Filtered BEFORE find_fpcalc, so a fully tagged tree
     # requires neither fpcalc nor connectivity at all.
@@ -1296,6 +1626,7 @@ def cmd_identify(args, compress_result=None):
     log(f"\nIdentification de {len(pending)} copie(s) compressée(s)…")
 
     ok = no_match = failed = cached_hits = 0
+    failures: list = []
     for i, path in enumerate(pending, 1):
         name = os.path.relpath(path, out_root)
         probe = ffprobe_json(path)
@@ -1323,10 +1654,17 @@ def cmd_identify(args, compress_result=None):
             except RuntimeError as e:
                 log(f"      empreinte impossible : {e}")
                 failed += 1
+                failures.append({"source": None, "output": name,
+                                 "stage": "identify",
+                                 "reason": f"empreinte impossible : {e}"})
                 continue
             root = acoustid_lookup(fp, dur)
             if root.get("status") != "ok":
                 failed += 1
+                failures.append({"source": None, "output": name,
+                                 "stage": "identify",
+                                 "reason": "AcoustID sans réponse "
+                                           f"({root.get('status') or 'vide'})"})
                 continue
             best = pick_candidate(root, dur)
             if not best:
@@ -1374,6 +1712,9 @@ def cmd_identify(args, compress_result=None):
             # files in; now the copy is just counted as one failure.
             log(f"      balises impossibles : {e}")
             failed += 1
+            failures.append({"source": None, "output": name,
+                             "stage": "identify",
+                             "reason": f"balises impossibles : {e}"})
             continue
         # Android updates embedded artwork only for Opus, whose custom writer
         # is Android-safe. Its jaudiotagger path intentionally writes text only
@@ -1394,8 +1735,18 @@ def cmd_identify(args, compress_result=None):
         summary += f", {cached_hits} depuis le cache"
     if already_tagged:
         summary += f", {already_tagged} déjà tagués ignorés"
+    elapsed_id = time.monotonic() - t_start
     log(summary
-        + (f" — {time.monotonic() - t_start:.1f} s" if ok + no_match + failed else ""))
+        + (f" — {elapsed_id:.1f} s" if ok + no_match + failed else ""))
+    return {"report": {"version": 1,
+                       "command": getattr(args, "cmd", "identify"),
+                       "source": os.path.abspath(args.source),
+                       "output": out_root,
+                       "elapsed_s": round(elapsed_id, 1),
+                       "summary": {"tagged": ok, "no_match": no_match,
+                                   "failed": failed, "cached": cached_hits,
+                                   "already_tagged": already_tagged},
+                       "failures": failures}}
 
 
 # ----------------------------------------------------------------------------
@@ -1409,6 +1760,12 @@ def main():
     def add_common(p):
         p.add_argument("source", help="dossier musical à traiter")
         p.add_argument("-o", "--output", help="dossier de sortie (copies Ogg)")
+        p.add_argument("--report", metavar="FICHIER",
+                       help="rapport JSON de fin (défaut : "
+                            f"<sortie>/{REPORT_NAME})")
+        p.add_argument("--retry-report", dest="retry_report", metavar="FICHIER",
+                       help="ne retraiter que les fichiers en échec de ce "
+                            "rapport")
 
     p = sub.add_parser("compress", help="compresser la bibliothèque en Ogg/Opus")
     add_common(p)
@@ -1437,13 +1794,27 @@ def main():
     p.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()
+    res: dict = {}
     if args.cmd == "compress":
-        cmd_compress(args)
+        res = cmd_compress(args) or {}
     elif args.cmd == "identify":
-        cmd_identify(args)
+        res = cmd_identify(args) or {}
     elif args.cmd == "compressidentify":
-        res = cmd_compress(args)
-        cmd_identify(args, compress_result=res)
+        res = cmd_compress(args) or {}
+        identified = cmd_identify(args, compress_result=res) or {}
+        extra = identified.get("report") or {}
+        if extra:
+            report = res.get("report") or {"output": extra.get("output")}
+            report.setdefault("failures", []).extend(extra.get("failures") or [])
+            report["identification"] = extra.get("summary") or {}
+            res["report"] = report
+
+    # Rapport unique, écrit une fois que toutes les étapes ont parlé.
+    report = res.get("report") or {}
+    if report and report.get("output"):
+        report["command"] = args.cmd
+        write_report(args.report or os.path.join(report["output"], REPORT_NAME),
+                     report)
 
 
 if __name__ == "__main__":

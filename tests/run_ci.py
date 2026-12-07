@@ -46,6 +46,41 @@ def prepare(workspace):
     for name in os.listdir(ROOT):
         if name.endswith(".py"):
             shutil.copy(os.path.join(ROOT, name), workspace)
+    # L'étape « Unit tests » lance `python -m pytest tests/test_units.py` :
+    # sans le dossier tests/ elle échouait ici (« file or directory not
+    # found ») alors qu'elle passe sur GitHub.
+    shutil.copytree(os.path.join(ROOT, "tests"), os.path.join(workspace, "tests"),
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # La clé AcoustID vit hors dépôt (acoustid.key, ignoré par git comme dans
+    # l'app) : un runner GitHub n'en a pas et identifie avec la clé de démo.
+    # En local, l'étape « compressidentify » doit interroger AcoustID avec la
+    # vraie clé, donc le dossier de travail la reçoit aussi.
+    key_file = os.path.join(ROOT, "acoustid.key")
+    if os.path.isfile(key_file):
+        shutil.copy(key_file, os.path.join(workspace, "acoustid.key"))
+
+
+def report_acoustid_key(workspace):
+    """Dit si le dossier de travail a trouvé la clé locale (jamais sa valeur)."""
+    local = os.path.isfile(os.path.join(ROOT, "acoustid.key"))
+    r = subprocess.run(
+        [sys.executable, "-c",
+         "import simplyconvert as s;"
+         " print('demo' if s.ACOUSTID_CLIENT == s.ACOUSTID_DEMO_CLIENT"
+         " else 'cle')"],
+        cwd=workspace, capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
+    found = (r.stdout or "").strip() == "cle"
+    if not local:
+        print("--- clé AcoustID : pas de acoustid.key local (clé de démo)")
+    elif found:
+        print("--- clé AcoustID : clé locale trouvée par le dossier de travail")
+    else:
+        print("--- clé AcoustID : ECHEC — le dossier de travail ne voit pas acoustid.key")
+        err = (r.stderr or "").strip().splitlines()
+        if err:
+            print(f"    ! {err[-1]}")
+    return 0 if (found or not local) else 1
 
 
 def main():
@@ -66,6 +101,7 @@ def main():
 
     workspace = tempfile.mkdtemp(prefix="ci_local_")
     prepare(workspace)
+    key_rc = report_acoustid_key(workspace)
     ran = failed = 0
     try:
         for step in steps:
@@ -101,7 +137,7 @@ def main():
             shutil.rmtree(workspace, ignore_errors=True)
 
     print(f"\n{ran - failed}/{ran} étape(s) OK" if ran else "\naucune étape exécutée")
-    return 1 if failed or not ran else 0
+    return 1 if failed or not ran or key_rc else 0
 
 
 if __name__ == "__main__":

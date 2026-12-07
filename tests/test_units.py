@@ -8,6 +8,7 @@ les valeurs par défaut et le suivi du dossier de sortie.
     python -m pytest -q tests/test_units.py
 """
 
+import json
 import os
 import sys
 
@@ -194,6 +195,32 @@ def test_gui_settings_roundtrip(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_gui_report_lives_next_to_the_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "SETTINGS_PATH", str(tmp_path / "gui.json"))
+    assert gui.default_report_path() == str(tmp_path / "report.json")
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_gui_log_colours_and_last_file():
+    assert gui.log_tag("      échec : ffmpeg failed") == "err"
+    assert gui.log_tag("      → Jazz/a.ogg (49 ko)") == "ok"
+    assert gui.log_tag("  [1/2] conversion : a.flac") == "dim"
+    assert gui.log_tag("Résumé : 2 convertis") is None
+
+    assert gui.last_file_from("  [12/345] conversion : Jazz/x.flac") \
+        == "Jazz/x.flac"
+    assert gui.last_file_from("  [12/345] Jazz/x.ogg") == "Jazz/x.ogg"
+    assert gui.last_file_from("Résumé : 2 convertis") == ""
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_gui_human_duration():
+    assert gui.human_duration(12) == "12 s"
+    assert gui.human_duration(260) == "4 min 20 s"
+    assert gui.human_duration(3900) == "1 h 05"
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
 def test_settings_path_lives_next_to_the_app(tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "APP_DIR", str(tmp_path))
     assert gui.default_settings_path() == str(tmp_path / "gui.json")
@@ -229,7 +256,153 @@ def test_gui_ignores_settings_of_a_missing_source(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Cache d'identification (point 9)
+# Sorties déjà présentes, garde-fous, espace, rapport (points 1, 2, 5)
+# ---------------------------------------------------------------------------
+
+def _wav(path, seconds=1.0, rate=8000):
+    """Petit WAV silencieux : un audio que mutagen sait lire, sans ffmpeg."""
+    import struct
+    import wave
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack("<h", 0) * int(seconds * rate))
+    return str(path)
+
+
+def test_output_problem_flags_empty_and_inconsistent_copies(tmp_path):
+    empty = tmp_path / "vide.ogg"
+    empty.write_bytes(b"")
+    assert sc.output_problem(str(empty)) == "fichier vide"
+    assert "illisible" in sc.output_problem(str(tmp_path / "absent.ogg"))
+
+    good = _wav(tmp_path / "bon.wav", seconds=2.0)
+    assert sc.output_problem(good) == ""
+    assert sc.output_problem(good, 2.0) == ""
+
+    short = _wav(tmp_path / "court.wav", seconds=1.0)
+    assert "durée incohérente" in sc.output_problem(short, 30.0)
+
+
+def test_guard_paths_refuses_overlapping_folders(tmp_path):
+    src = tmp_path / "Musique"
+    src.mkdir()
+    inside = src / "Ogg"
+    inside.mkdir()
+    with pytest.raises(SystemExit):
+        sc.guard_paths(str(src), str(src))
+    with pytest.raises(SystemExit):
+        sc.guard_paths(str(src), str(inside))
+    with pytest.raises(SystemExit):
+        sc.guard_paths(str(inside), str(src))
+    with pytest.raises(SystemExit):
+        sc.guard_paths(str(tmp_path / "absent"), str(tmp_path / "out"))
+    sc.guard_paths(str(src), str(tmp_path / "Musique_ogg"))   # voisin : ok
+
+
+def test_output_space_estimate_ignores_existing_copies(tmp_path):
+    src = tmp_path / "Musique"
+    src.mkdir()
+    lossless = src / "a.flac"
+    lossless.write_bytes(b"x" * 1000)
+    lossy = src / "b.mp3"
+    lossy.write_bytes(b"y" * 1000)
+    out = tmp_path / "out"
+    out.mkdir()
+    files = [(str(lossless), "", "a", "flac"), (str(lossy), "", "b", "mp3")]
+    assert sc.estimate_output_bytes(files, str(out)) == 300 + 1000
+    (out / "a.ogg").write_bytes(b"z")
+    assert sc.estimate_output_bytes(files, str(out)) == 1000
+
+
+def test_free_space_refuses_a_disk_that_is_far_too_small(tmp_path):
+    with pytest.raises(SystemExit):
+        sc.check_free_space(str(tmp_path), 10 ** 18)
+
+
+def test_report_roundtrip_and_retry_selection(tmp_path):
+    report = {"version": 1, "command": "compress",
+              "output": str(tmp_path), "summary": {"failed": 2},
+              "failures": [
+                  {"source": "A/x.flac", "output": None, "stage": "compress",
+                   "reason": "boum"},
+                  {"source": None, "output": "A/y.ogg", "stage": "identify",
+                   "reason": "réseau"}]}
+    path = tmp_path / "rapport.json"
+    sc.write_report(str(path), report)
+    assert json.loads(path.read_text(encoding="utf-8"))["summary"]["failed"] == 2
+    assert sc.load_retry(str(path), "compress") == {"A/x.flac"}
+    assert sc.load_retry(str(path), "identify") == {"A/y.ogg"}
+
+
+# ---------------------------------------------------------------------------
+# Cache d'identification (point 9) et robustesse des caches (point 4)
+# ---------------------------------------------------------------------------
+
+def test_cache_quarantines_a_corrupt_file(tmp_path):
+    path = tmp_path / "cache.json"
+    path.write_text("{pas du json", encoding="utf-8")
+    cache = sc.LookupCache(str(path))
+    assert cache.data == {}
+    assert cache.error
+    assert (tmp_path / "cache.json.bad").exists()
+    assert not path.exists()
+
+
+def test_cache_reads_the_old_flat_format(tmp_path):
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    key = sc.RgCache(str(tmp_path / "neuf.json")).key(str(src))
+    path = tmp_path / "cache.json"
+    path.write_text(json.dumps({key: {"gain": 1.5, "peak": 100}}),
+                    encoding="utf-8")
+    assert sc.RgCache(str(path)).get(str(src))["gain"] == 1.5
+
+
+def test_cache_save_writes_a_versioned_envelope(tmp_path):
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    path = tmp_path / "cache.json"
+    cache = sc.LookupCache(str(path))
+    cache.put(str(src), {"album": "Al"})
+    cache.save()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["version"] == 1
+    assert list(raw["entries"].values())[0]["album"] == "Al"
+
+
+def test_cache_save_keeps_what_another_instance_wrote(tmp_path):
+    mine_src = tmp_path / "mien.ogg"
+    mine_src.write_bytes(b"x")
+    theirs_src = tmp_path / "leur.ogg"
+    theirs_src.write_bytes(b"y")
+    path = tmp_path / "cache.json"
+    mine = sc.LookupCache(str(path))
+    theirs = sc.LookupCache(str(path))
+    mine.put(str(mine_src), {"album": "Mien"})
+    theirs.put(str(theirs_src), {"album": "Leur"})
+    mine.save()
+    theirs.save()
+    reloaded = sc.LookupCache(str(path))
+    assert reloaded.get(str(mine_src))["album"] == "Mien"
+    assert reloaded.get(str(theirs_src))["album"] == "Leur"
+
+
+def test_lookup_cache_forgets_old_entries(tmp_path):
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    path = tmp_path / "cache.json"
+    cache = sc.LookupCache(str(path))
+    cache.put(str(src), {"album": "Al"})
+    cache.data[cache.key(str(src))]["at"] = 1        # très vieux
+    cache.save()
+    assert json.loads(path.read_text(encoding="utf-8"))["entries"] == {}
+
+
+# ---------------------------------------------------------------------------
+# Cache d'identification (historique)
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 
 def test_lookup_cache_roundtrip(tmp_path):

@@ -3,7 +3,8 @@
 
 One screen: source folder, output folder, mode, bitrate, cores, auto-volume,
 dry-run — and an Apply button that streams the engine's log live into the
-window, with a progress bar and a Cancel button. Pure tkinter (Python
+window, with a progress bar, an ETA, a Cancel button, an "open folder" button
+and a failures panel fed by the engine's JSON report. Pure tkinter (Python
 stdlib): no extra dependency, identical on Linux, macOS and Windows.
 
 Run it with `python3 simplyconvert_gui.py` (or via run_gui.sh / run_gui.bat).
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -52,6 +54,58 @@ SETTINGS_PATH = default_settings_path()
 
 # Le moteur journalise « [12/345] … » : c'est ce qui alimente la progression.
 PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]")
+
+
+# Rapport du dernier traitement, écrit par le moteur (--report) : il alimente
+# le panneau d'échecs et le bouton « réessayer ». Rangé à côté de gui.json,
+# donc il suit la même règle de repli (dossier de l'app ou ~/.music_compress).
+def default_report_path() -> str:
+    return os.path.join(os.path.dirname(SETTINGS_PATH), "report.json")
+
+
+# Mots qui signalent une ligne d'erreur du moteur dans le journal.
+ERROR_WORDS = ("échec", "impossible", "illisible", "non écrite", "indisponible",
+               "Erreur", "erreur", "introuvable")
+
+
+def log_tag(line: str):
+    """Tag Tk d'une ligne de journal : erreur, succès, ou grisé."""
+    if any(word in line for word in ERROR_WORDS):
+        return "err"
+    if line.strip().startswith("→"):
+        return "ok"
+    if line.startswith("  "):
+        return "dim"
+    return None
+
+
+def last_file_from(line: str) -> str:
+    """Fichier cité par une ligne de progression du moteur.
+
+    «   [12/345] conversion : Jazz/x.flac » -> « Jazz/x.flac » ;
+    «   [12/345] Jazz/x.ogg » (identification) -> « Jazz/x.ogg ».
+    """
+    match = PROGRESS_RE.search(line)
+    if not match:
+        return ""
+    rest = line[match.end():].strip()
+    if not rest:
+        return ""
+    if " : " in rest:
+        rest = rest.rsplit(" : ", 1)[1].strip()
+    return rest
+
+
+def human_duration(seconds: float) -> str:
+    """« 12 s », « 4 min 20 s », « 1 h 05 »."""
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total} s"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} min {secs:02d} s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes:02d}"
 
 
 def default_jobs() -> int:
@@ -120,11 +174,20 @@ ACCENT = "#4FC3F7"
 class ApplyLog:
     """Thread-safe pipe between the engine subprocess and the Tk text widget."""
 
-    def __init__(self, widget: tk.Text, q: queue.Queue):
+    def __init__(self, widget: tk.Text, q: queue.Queue,
+                 on_line=None, on_finished=None):
         self.widget = widget
         self.q = q
         self.timer = None
+        # Appelés depuis le thread Tk uniquement : le thread qui lit le
+        # sous-processus ne touche jamais à un widget (un `after` depuis un
+        # autre thread casse la boucle Tk : « main thread is not in main
+        # loop », et tout le suivi du traitement était perdu).
+        self.on_line = on_line
+        self.on_finished = on_finished
         self.widget.tag_configure("dim", foreground=DIM)
+        self.widget.tag_configure("err", foreground="#FF8A80")
+        self.widget.tag_configure("ok", foreground="#8CE99A")
 
     def pump(self):
         # The Text is kept disabled (read-only look) — but Tk silently drops
@@ -139,9 +202,15 @@ class ApplyLog:
             self.widget.configure(state="normal")
             try:
                 while True:
-                    line = self.q.get_nowait()
-                    tag = "dim" if line.startswith("  ") else None
-                    self.widget.insert(tk.END, line + "\n", tag)
+                    item = self.q.get_nowait()
+                    if isinstance(item, tuple):
+                        # (« fin », code) : posé par le thread de lecture.
+                        if self.on_finished:
+                            self.on_finished(item[1])
+                        continue
+                    self.widget.insert(tk.END, item + "\n", log_tag(item))
+                    if self.on_line:
+                        self.on_line(item)
                     self.widget.see(tk.END)
                     inserted = True
             except queue.Empty:
@@ -169,12 +238,17 @@ class App(tk.Tk):
         super().__init__()
         self.title("SimplyConvert")
         self.configure(bg=BG)
-        self.minsize(680, 620)
+        self.minsize(680, 660)
         self.proc = None
         self.cancelled = False
         self.force_timer = None
         self.cpu = os.cpu_count() or 1
         self.saved = resume_settings(load_settings())
+        # Rapport du dernier traitement (relu pour le panneau d'échecs) et
+        # instants de départ pour l'ETA.
+        self.report_path = default_report_path()
+        self.t_start = time.monotonic()
+        self._failures: list = []
 
         pad = {"padx": 12, "pady": 6}
         frm = tk.Frame(self, bg=BG)
@@ -277,15 +351,33 @@ class App(tk.Tk):
         opts.columnconfigure(1, weight=1)
 
         # ------------------------------------------------------------------
-        # Apply button
+        # Actions
         # ------------------------------------------------------------------
-        self.apply_btn = tk.Button(frm, text="APPLIQUER", command=self.apply,
+        actions = tk.Frame(frm, bg=BG)
+        actions.pack(pady=(2, 6))
+        self.apply_btn = tk.Button(actions, text="APPLIQUER", command=self.apply,
                                    bg=ACCENT, fg="#062A3A",
                                    activebackground="#7AD4F9",
                                    activeforeground="#062A3A",
                                    relief="flat", font=("TkDefaultFont", 12, "bold"),
                                    padx=24, pady=8, cursor="hand2")
-        self.apply_btn.pack(pady=(2, 6))
+        self.apply_btn.pack(side="left", padx=(0, 8))
+        self.open_btn = tk.Button(actions, text="OUVRIR LE DOSSIER",
+                                  command=self.open_out_dir,
+                                  bg=PANEL, fg=TEXT, activebackground=BG,
+                                  activeforeground=TEXT, relief="flat",
+                                  font=("TkDefaultFont", 11), padx=16, pady=8,
+                                  cursor="hand2")
+        self.open_btn.pack(side="left", padx=(0, 8))
+        # Réessai : relance le moteur avec --retry-report sur le rapport du
+        # dernier passage, donc seuls les fichiers en échec sont repris.
+        self.retry_btn = tk.Button(actions, text="RÉESSAYER LES ÉCHECS",
+                                   command=self.retry_failures,
+                                   bg=PANEL, fg=TEXT, activebackground=BG,
+                                   activeforeground=TEXT, relief="flat",
+                                   font=("TkDefaultFont", 11), padx=16, pady=8,
+                                   state="disabled")
+        self.retry_btn.pack(side="left")
 
         # ------------------------------------------------------------------
         # Progression + annulation
@@ -295,7 +387,7 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(bar_row, mode="determinate",
                                         maximum=100, value=0)
         self.progress.pack(side="left", fill="x", expand=True)
-        self.progress_lbl = tk.Label(bar_row, text="", bg=BG, fg=DIM, width=16,
+        self.progress_lbl = tk.Label(bar_row, text="", bg=BG, fg=DIM, width=50,
                                      anchor="e")
         self.progress_lbl.pack(side="left", padx=(10, 0))
         self.cancel_btn = tk.Button(bar_row, text="ANNULER", command=self.cancel,
@@ -303,6 +395,15 @@ class App(tk.Tk):
                                     activeforeground=TEXT, relief="flat",
                                     state="disabled", padx=10)
         self.cancel_btn.pack(side="left", padx=(10, 0))
+
+        # Dernier fichier terminé : le moteur journalise en fin de fichier (et
+        # dans l'ordre des fichiers), donc on n'affiche jamais un faux « en
+        # cours ». Le compteur, lui, reste alimenté par « [i/N] ».
+        self.last_lbl = tk.Label(frm, text="", bg=BG, fg=DIM, anchor="w")
+        self.last_lbl.pack(fill="x", padx=12)
+        # Panneau d'échecs : alimenté par le rapport JSON du moteur.
+        self.fail_lbl = tk.Label(frm, text="", bg=BG, fg="#FF8A80", anchor="w")
+        self.fail_lbl.pack(fill="x", padx=12, pady=(0, 4))
 
         # ------------------------------------------------------------------
         # Log area
@@ -318,7 +419,9 @@ class App(tk.Tk):
         self.log_widget.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.q = queue.Queue()
-        self.pumper = ApplyLog(self.log_widget, self.q)
+        self.pumper = ApplyLog(self.log_widget, self.q,
+                               on_line=self._on_log_line,
+                               on_finished=self._finished)
         self.pumper.timer = self.log_widget.after(120, self.pumper.pump)
 
         # Le dossier de sortie suit la source quel que soit le moyen de la
@@ -405,8 +508,13 @@ class App(tk.Tk):
         return max(1, min(self.cpu, jobs))
 
     def on_close(self):
+        running = bool(self.proc and self.proc.poll() is None)
+        if running and not messagebox.askyesno(
+                "SimplyConvert",
+                "Un traitement est en cours. L'arrêter et quitter ?"):
+            return          # l'utilisateur veut laisser tourner : ne rien faire
         save_settings(self.current_settings())
-        if self.proc and self.proc.poll() is None:
+        if running:
             self.proc.terminate()
         self.destroy()
 
@@ -425,7 +533,66 @@ class App(tk.Tk):
     # ----------------------------------------------------------------------
     # Exécution
 
-    def apply(self):
+    def open_out_dir(self):
+        """Ouvre le dossier de sortie dans le gestionnaire de fichiers.
+
+        Sans dossier (pas encore créé), on le dit dans le journal plutôt que
+        d'ouvrir autre chose à sa place.
+        """
+        out = self.out_var.get().strip()
+        if not out or not os.path.isdir(out):
+            self.q.put("— dossier de sortie pas encore créé : rien à ouvrir —")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(out)          # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", out])
+            else:
+                subprocess.Popen(["xdg-open", out],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            self.q.put(f"— dossier ouvert : {out} —")
+        except OSError as e:
+            self.q.put(f"— ouverture impossible : {e} —")
+
+    def _read_failures(self) -> list:
+        """Échecs du dernier passage, lus dans le rapport du moteur.
+
+        Rapport absent, illisible ou d'un autre format : liste vide, jamais
+        d'exception (le panneau d'échecs ne doit pas casser la fenêtre).
+        """
+        try:
+            with open(self.report_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return []
+        items = data.get("failures") if isinstance(data, dict) else None
+        return [item for item in items or [] if isinstance(item, dict)]
+
+    def _show_failures(self):
+        """Met à jour le panneau d'échecs à partir du rapport."""
+        self._failures = self._read_failures()
+        if self._failures:
+            self.fail_lbl.configure(
+                text=f"{len(self._failures)} échec(s) — voir le journal")
+            self.retry_btn.configure(state="normal")
+        else:
+            self.fail_lbl.configure(text="")
+            self.retry_btn.configure(state="disabled")
+
+    def retry_failures(self):
+        """Relance seulement les fichiers listés en échec dans le rapport."""
+        if self.proc and self.proc.poll() is None:
+            return
+        if not os.path.isfile(self.report_path):
+            self._failures = []
+            self.fail_lbl.configure(text="")
+            self.retry_btn.configure(state="disabled")
+            return
+        self.apply(extra=["--retry-report", self.report_path])
+
+    def apply(self, extra=None):
         src = self.src_var.get().strip()
         out = self.out_var.get().strip()
         if not src or not os.path.isdir(src):
@@ -440,8 +607,25 @@ class App(tk.Tk):
 
         save_settings(self.current_settings())
 
+        # Rapport du passage en cours, à un chemin stable qui appartient au
+        # GUI : il sert au panneau d'échecs puis à --retry-report. Le rapport
+        # précédent est effacé pour ne jamais être relu comme celui-ci — sauf
+        # en reprise (--retry-report) : c'est justement lui qu'on relit.
+        self.report_path = default_report_path()
+        if not extra:
+            try:
+                os.remove(self.report_path)
+            except OSError:
+                pass
+        self._failures = []
+        self.fail_lbl.configure(text="")
+        self.retry_btn.configure(state="disabled")
+        self.last_lbl.configure(text="")
+        self.t_start = time.monotonic()
+
         mode = self.mode_var.get()
-        cmd = [sys.executable, "-u", SCRIPT, mode, src, "-o", out]
+        cmd = [sys.executable, "-u", SCRIPT, mode, src, "-o", out,
+               "--report", self.report_path]
         # Bitrate / auto-volume / speed / cores only exist for the compress
         # modes; the identify parser would reject them ("argument inconnu").
         if mode != "identify":
@@ -453,6 +637,9 @@ class App(tk.Tk):
             cmd += ["--jobs", str(self._clamped_jobs())]
         if self.dry_var.get():
             cmd.append("--dry-run")
+        if extra:
+            # Reprise ciblée : --retry-report ne retraite que les échecs.
+            cmd += list(extra)
 
         self.log_widget.configure(state="normal")
         self.log_widget.delete("1.0", tk.END)
@@ -461,7 +648,7 @@ class App(tk.Tk):
         self.cancel_btn.configure(state="normal")
         self.cancelled = False
         self.progress.configure(value=0)
-        self.progress_lbl.configure(text="")
+        self.progress_lbl.configure(text="0 / 0")
         # CREATE_NO_WINDOW: the engine must not flash a console on Windows.
         no_window = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.proc = subprocess.Popen(
@@ -485,11 +672,41 @@ class App(tk.Tk):
 
         self.force_timer = self.after(3000, force)
 
+    def _on_log_line(self, line: str):
+        """Progression et dernier fichier, lus dans le journal (thread Tk)."""
+        match = PROGRESS_RE.search(line)
+        if not match:
+            return
+        self._set_progress(int(match.group(1)), int(match.group(2)))
+        name = last_file_from(line)
+        if name:
+            self._set_last(name)
+
     def _set_progress(self, done: int, total: int):
         pct = min(100, int(done * 100 / total)) if total else 0
         try:
             self.progress.configure(value=pct)
-            self.progress_lbl.configure(text=f"{done} / {total}")
+            parts = [f"{done} / {total}"]
+            elapsed = time.monotonic() - self.t_start
+            # ETA seulement quand la moyenne veut dire quelque chose : total
+            # connu et au moins deux fichiers terminés (un seul, et le temps
+            # mesuré est celui du démarrage du moteur, pas d'un encodage).
+            if total and done >= 2 and elapsed > 0:
+                per = elapsed / done
+                parts.append(f"{per:.1f} s/piste")
+                remaining = (total - done) * per
+                if done < total and remaining >= 1:
+                    parts.append(f"~{human_duration(remaining)} restantes")
+            self.progress_lbl.configure(text=" · ".join(parts))
+        except tk.TclError:
+            pass        # fenêtre déjà fermée
+
+    def _set_last(self, name: str):
+        """Nom du dernier fichier terminé (le moteur journalise à la fin)."""
+        try:
+            if len(name) > 80:
+                name = "…" + name[-79:]
+            self.last_lbl.configure(text=f"Dernier terminé : {name}")
         except tk.TclError:
             pass        # fenêtre déjà fermée
 
@@ -499,27 +716,25 @@ class App(tk.Tk):
             self.cancel_btn.configure(state="disabled")
             if rc == 0 and not self.cancelled:
                 self.progress.configure(value=100)
+            self._show_failures()
         except tk.TclError:
             pass        # fenêtre déjà fermée
 
     def drain(self):
+        """Lit le sous-processus et empile ses lignes ; le thread Tk affiche.
+
+        Aucun appel Tk ici : `after()` depuis un autre thread casse la boucle
+        (« main thread is not in main loop ») et tout le suivi du traitement
+        était perdu. La fin du passage est empilée comme un tuple, traité par
+        le pompeur.
+        """
         assert self.proc and self.proc.stdout
         for line in self.proc.stdout:
-            match = PROGRESS_RE.search(line)
-            if match:
-                done, total = int(match.group(1)), int(match.group(2))
-                try:
-                    self.after(0, lambda d=done, t=total: self._set_progress(d, t))
-                except tk.TclError:
-                    return      # fenêtre fermée pendant le traitement
             self.q.put(line.rstrip("\n"))
         rc = self.proc.wait()
         self.q.put("")
         self.q.put(f"— Terminé (code {rc}) —")
-        try:
-            self.after(0, lambda: self._finished(rc))
-        except tk.TclError:
-            pass
+        self.q.put(("finished", rc))
 
 
 if __name__ == "__main__":
