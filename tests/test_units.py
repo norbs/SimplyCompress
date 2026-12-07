@@ -830,3 +830,73 @@ def test_cache_sweep_forgets_stale_keys(tmp_path):
     assert cache.sweep() == 2
     assert cache.data == {}
     assert cache.dirty is True
+
+
+# ---------------------------------------------------------------------------
+# Relance : une copie existante est adoptée, le manifeste survit au passage
+# ---------------------------------------------------------------------------
+
+def _run_compress(src, out, report, monkeypatch):
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "compress", str(src),
+                         "-o", str(out), "--jobs", "1",
+                         "--no-auto-volume", "--report", str(report)])
+    sc.main()
+    with open(str(report), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_second_run_does_not_rewrite_existing_copies(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(3):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    report = tmp_path / "rapport.json"
+
+    first = _run_compress(src, out, report, monkeypatch)
+    assert first["summary"]["converted"] == 3
+    copies = sorted(out.glob("*.ogg"))
+    assert len(copies) == 3
+    stamps = {p.name: p.stat().st_mtime_ns for p in copies}
+
+    # Copie présente mais absente du manifeste (passage interrompu, ou copie
+    # d'une version antérieure) : elle doit être adoptée, pas sondée à chaque
+    # passage sans jamais être enregistrée.
+    os.remove(os.path.join(str(out), sc.MANIFEST_NAME))
+    second = _run_compress(src, out, report, monkeypatch)
+    assert second["summary"]["dest_exists"] == 3
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), encoding="utf-8") as f:
+        assert len(json.load(f)) == 3
+
+    third = _run_compress(src, out, report, monkeypatch)
+    assert third["summary"] == {"converted": 0, "copied": 0, "kept": 3,
+                                "failed": 0, "dest_exists": 0, "same_track": 0}
+    # Rien réécrit : ni nouveau fichier, ni date de copie modifiée.
+    assert {p.name: p.stat().st_mtime_ns for p in copies} == stamps
+    assert sorted(p.name for p in out.glob("*.ogg")) == sorted(stamps)
+
+
+def test_manifest_is_written_before_the_run_ends(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    monkeypatch.setattr(sc, "MANIFEST_SAVE_INTERVAL_S", 0.0)
+    real = sc.convert_to_ogg
+    seen = {}
+
+    def spy(path, dst, kbps):
+        if path.endswith("01.wav"):
+            mpath = os.path.join(str(out), sc.MANIFEST_NAME)
+            if os.path.exists(mpath):
+                with open(mpath, encoding="utf-8") as f:
+                    seen.update(json.load(f))
+        return real(path, dst, kbps)
+
+    monkeypatch.setattr(sc, "convert_to_ogg", spy)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    assert "00.wav" in seen      # déjà écrit alors que le passage tourne

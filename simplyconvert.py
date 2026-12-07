@@ -147,6 +147,10 @@ META_RETRY_BASE_SEC = 3600.0
 META_RETRY_MAX_SEC = 6 * 3600.0
 
 MANIFEST_NAME = ".simplyplay_manifest.json"
+# Le manifeste n'est pas seulement écrit en fin de passage : sans cela une
+# interruption (Ctrl-C, bouton Stop, plantage) perdait toutes les conversions
+# du passage, qui revenaient ensuite en « destination déjà présente ».
+MANIFEST_SAVE_INTERVAL_S = 30.0
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
 LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
 # Pochettes récupérées, une par release-group : une bibliothèque entière ne
@@ -1230,6 +1234,15 @@ def cmd_compress(args) -> dict:
     suspects: list = []
     suspects_lock = threading.Lock()
 
+    def save_manifest():
+        """Écrit le manifeste de façon atomique (tmp + rename)."""
+        with manifest_lock:
+            snapshot = dict(manifest)
+        tmp_manifest = manifest_path + ".tmp"
+        with open(tmp_manifest, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, indent=1, ensure_ascii=False)
+        os.replace(tmp_manifest, manifest_path)
+
     def process(job):
         """Convertit un fichier et renvoie (lignes à journaliser, compteur,
         entrée de manifeste). Aucune écriture d'écran ici : le fil principal
@@ -1313,7 +1326,10 @@ def cmd_compress(args) -> dict:
             healthy = candidate
         if healthy:
             lines.append(f"{tag} destination déjà présente, sauté : {rel_src}")
-            return lines, "dest_exists", None, None
+            # Adoptée dans le manifeste : sans entrée, ce fichier était
+            # re-sondé et re-journalisé à chaque passage, indéfiniment.
+            return (lines, "dest_exists",
+                    (rel_src, os.path.relpath(healthy, out_root)), None)
 
         # ReplayGain analysis (cached) — feeds the tags written on the copy.
         rg = None
@@ -1371,9 +1387,10 @@ def cmd_compress(args) -> dict:
     # [1/N] à [3924/N] sans rien dire (impression que le programme a sauté
     # des morceaux).
     kept_run = 0
+    last_save = time.monotonic()
 
     def finish(lines, counter, entry, failure):
-        nonlocal kept_run
+        nonlocal kept_run, last_save
         if counter:
             stats[counter] += 1
         if counter == "kept":
@@ -1390,6 +1407,12 @@ def cmd_compress(args) -> dict:
         if entry:
             with manifest_lock:
                 manifest[entry[0]] = entry[1]
+            if time.monotonic() - last_save >= MANIFEST_SAVE_INTERVAL_S:
+                try:
+                    save_manifest()
+                except OSError as e:
+                    log(f"(manifeste non écrit : {e})")
+                last_save = time.monotonic()
 
     if jobs > 1:
         # pool.map conserve l'ordre des fichiers : le journal reste rangé.
@@ -1403,6 +1426,14 @@ def cmd_compress(args) -> dict:
         log(f"      {kept_run} fichier(s) déjà traités")
         kept_run = 0
 
+    # Doublon de format écarté : il pointe vers la copie de la version
+    # retenue, sinon il repasserait lui aussi par la sonde à chaque passage.
+    for loser, winner in same_track.items():
+        rel_loser = os.path.relpath(loser, src_root)
+        rel_winner = os.path.relpath(winner, src_root)
+        if rel_loser not in manifest and rel_winner in manifest:
+            manifest[rel_loser] = manifest[rel_winner]
+
     # Recopie exacte des fichiers annexes (jpg/jpeg/png/txt/doc/docx/odt/xls/
     # xlsx/ods) dans la sortie, même nom, écrasement si présent.
     meta_list: list[str] = []
@@ -1413,8 +1444,7 @@ def cmd_compress(args) -> dict:
         shutil.copy2(src_meta, dst)
         meta_list.append(os.path.relpath(dst, out_root))
 
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=1, ensure_ascii=False)
+    save_manifest()
 
     total_src = sum(os.path.getsize(os.path.join(src_root, r)) for r in manifest
                     if os.path.exists(os.path.join(src_root, r)))
