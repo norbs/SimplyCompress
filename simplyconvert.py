@@ -43,6 +43,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -701,7 +703,10 @@ class LookupCache(RgCache):
         with self.lock:
             stale = []
             for key in list(self.data):
-                src, _, _ = key.rpartition("::")
+                # La clé est « chemin::taille::mtime » : couper au DERNIER
+                # « :: » ne donnerait qu'un chemin bidon (« …/x.ogg::123 »)
+                # et jetterait toutes les entrées valides à chaque passage.
+                src = key.rsplit("::", 2)[0]
                 try:
                     if not src or not os.path.isfile(src) \
                             or self.key(src) != key:
@@ -740,6 +745,56 @@ def first_tag_text(value) -> str:
     return str(value or "").strip()
 
 
+def normalize_artist(name: str) -> str:
+    """Nom comparable : minuscules, sans accents, espaces normalisés."""
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(text.casefold().split())
+
+
+def artist_names(tags) -> list:
+    """Artistes portés par des balises (artist, puis albumartist)."""
+    names = []
+    for key in ("artist", "albumartist", "album artist"):
+        value = read_field(tags, key)
+        items = value if isinstance(value, (list, tuple)) else [value]
+        for item in items:
+            text = str(item or "").strip()
+            if text and text not in names:
+                names.append(text)
+    return names
+
+
+def file_artist_names(path: str) -> list:
+    """Artistes d'un fichier d'après ses balises (liste vide si aucune)."""
+    try:
+        audio = MutagenFile(path, easy=True)
+        tags = audio.tags if audio is not None else None
+    except (MutagenError, OSError):
+        return []
+    return artist_names(tags) if tags else []
+
+
+def ignored_artist(path: str, names=(), fallback: str = "") -> str:
+    """Artiste exclu de l'identification, sinon "".
+
+    L'artiste est lu sur la copie ; si elle n'a aucune balise (copie neuve dont
+    le taggage a échoué), `fallback` — l'original via le manifeste — fait foi.
+    Aucune empreinte ni requête n'est faite pour ces copies : elles restent
+    telles quelles.
+    """
+    wanted = {normalize_artist(name) for name in names or ()}
+    if not wanted:
+        return ""
+    for candidate in (path, fallback):
+        if not candidate:
+            continue
+        for name in file_artist_names(candidate):
+            if normalize_artist(name) in wanted:
+                return name
+    return ""
+
+
 def source_year_genre(src: str) -> tuple:
     """Année et genre déjà portés par l'original (aucune requête réseau)."""
     if not src:
@@ -764,6 +819,22 @@ def tags_up_to_date(tags, desired: dict) -> bool:
         if first_tag_text(read_field(tags, key)) != value:
             return False
     return True
+
+
+def has_embedded_cover(path: str) -> bool:
+    """La copie porte-t-elle déjà une pochette ? (inutile d'en télécharger)"""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    try:
+        if ext == "flac":
+            return bool(FLAC(path).pictures)
+        if ext in {"mp3", "mp2"}:
+            return any(key.startswith("APIC") for key in (ID3(path) or {}))
+        if ext in {"m4a", "m4b", "m4p", "m4r", "mp4"}:
+            audio = MutagenFile(path)
+            return bool(audio is not None and audio.get("covr"))
+        return bool(OggOpus(path).get("metadata_block_picture"))
+    except (MutagenError, OSError):
+        return False
 
 
 def cover_matches(path: str, cover: bytes) -> bool:
@@ -2007,6 +2078,7 @@ def fetch_album_info(
     needs_year: bool = True,
     needs_genre: bool = True,
     cover_dir: str = "",
+    need_cover: bool = True,
 ) -> tuple:
     """Return (album, Android-style year, Android-style genre, cover bytes,
     release-group id).
@@ -2039,11 +2111,44 @@ def fetch_album_info(
         year = extra_year or year
         genre = extra_genre or genre
 
-    return album, year, genre, fetch_cover(group_id, cover_dir), group_id
+    cover = fetch_cover(group_id, cover_dir) if need_cover else None
+    return album, year, genre, cover, group_id
 
 
 # Valeurs que les bibliothèques écrivent quand elles ne savent pas : les
 # recopier dans les copies ne sert à rien et masque le vrai manque.
+# Artistes jamais identifiés automatiquement : un disque parlé que MusicBrainz
+# rapproche d'un enregistrement musical coûte à chaque passage une empreinte et
+# une série de requêtes pour écrire de fausses balises. La liste vit **hors du
+# code**, dans un fichier de configuration (un nom par ligne, `#` pour
+# commenter) : `skip_artists.txt` à côté du script, sinon
+# ~/.music_compress/skip_artists.txt. `--skip-artist NOM` en ajoute un sans
+# toucher au fichier. Comparaison sans casse ni accents.
+SKIP_ARTISTS_NAME = "skip_artists.txt"
+
+
+def skip_artists_paths() -> list:
+    """Fichiers d'artistes exclus, dans l'ordre de priorité."""
+    return [os.path.join(SCRIPT_DIR, SKIP_ARTISTS_NAME),
+            os.path.join(os.path.expanduser("~"), ".music_compress",
+                         SKIP_ARTISTS_NAME)]
+
+
+def load_skip_artists() -> set:
+    """Artistes listés dans le premier fichier de configuration lisible."""
+    for path in skip_artists_paths():
+        try:
+            with open(path, encoding="utf-8") as f:
+                names = set()
+                for line in f:
+                    line = line.split("#", 1)[0].strip()
+                    if line:
+                        names.add(line)
+        except OSError:
+            continue        # absent ou illisible : on essaie le suivant
+        return names
+    return set()
+
 PLACEHOLDER_GENRES = {"inconnu", "inconnue", "unknown", "non renseigné",
                       "non renseigne", "n/a", "?", "??", "-"}
 
@@ -2118,6 +2223,52 @@ def set_cover(path: str, data: bytes):
         audio["METADATA_BLOCK_PICTURE"] = base64.b64encode(pic.write()).decode(
             "ascii")
         audio.save()
+
+
+def default_identify_jobs() -> int:
+    """Empreintes pré-calculées en parallèle : peu de gain au-delà de 4."""
+    try:
+        cpus = os.cpu_count() or 1
+    except NotImplementedError:      # pragma: no cover — plateforme exotique
+        cpus = 1
+    return max(1, min(4, cpus))
+
+
+def probe_and_fingerprint(path: str, fpcalc: str):
+    """Sonde et empreinte d'une copie, calculées hors du fil principal."""
+    probe = ffprobe_json(path)
+    dur = duration_seconds(probe)
+    return dur, fingerprint(path, dur, fpcalc)
+
+
+def fingerprints_ahead(paths, jobs: int, fpcalc: str):
+    """Pipeline d'empreintes : calculées d'avance, rendues dans l'ordre.
+
+    Un pool de `fpcalc` (2 × jobs en avance) prépare les copies suivantes
+    pendant que le fil principal interroge AcoustID/MusicBrainz. Les requêtes
+    ne sont pas parallélisées — la cadence MusicBrainz est une limite — mais le
+    temps CPU de l'empreinte quitte le chemin critique, et le journal reste
+    dans l'ordre des fichiers.
+    """
+    workers = max(1, int(jobs or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        ahead: deque = deque()
+        source = iter(paths)
+        for _ in range(workers * 2):
+            path = next(source, None)
+            if path is None:
+                break
+            ahead.append((path, pool.submit(probe_and_fingerprint, path, fpcalc)))
+        while ahead:
+            path, future = ahead.popleft()
+            try:
+                yield path, future.result(), None
+            except Exception as e:      # RuntimeError (fpcalc), OSError…
+                yield path, None, e
+            following = next(source, None)
+            if following is not None:
+                ahead.append((following, pool.submit(
+                    probe_and_fingerprint, following, fpcalc)))
 
 
 def needs_identification(path: str) -> bool:
@@ -2199,6 +2350,27 @@ def cmd_identify(args, compress_result=None):
                 if isinstance(out_rel, str)}
                if src_root and manifest else {})
 
+    # Artistes exclus (disques parlés…) : ni empreinte, ni requête, ni
+    # balise écrite. La liste vient du fichier de configuration (jamais du
+    # code) ; l'artiste est lu sur la copie, à défaut sur son original via le
+    # manifeste. Filtré avant tout le reste pour ne rien payer.
+    skip_names = load_skip_artists()
+    skip_names.update(getattr(args, "skip_artist", None) or ())
+    ignored: dict = {}
+    remaining = []
+    for path in files:
+        ignored_name = ignored_artist(
+            path, skip_names, sources.get(os.path.abspath(path), ""))
+        if ignored_name:
+            ignored[ignored_name] = ignored.get(ignored_name, 0) + 1
+        else:
+            remaining.append(path)
+    for ignored_name, count in sorted(ignored.items()):
+        log(f"({count} copie(s) de « {ignored_name} » ignorée(s) : artiste "
+            "exclu de l'identification)")
+    files = remaining
+    skipped_artists = sum(ignored.values())
+
     # Offline short-circuit (mirror of Track.needsIdentification): a copy
     # Reprise ciblée : ne retraiter que les copies en échec du rapport
     # précédent (le GUI réutilise son rapport pour le bouton « réessayer »).
@@ -2239,16 +2411,25 @@ def cmd_identify(args, compress_result=None):
     t_start = time.monotonic()
     log(f"\nIdentification de {len(pending)} copie(s) compressée(s)…")
 
+    # Une reprise demandée explicitement ignore le backoff : sinon le bouton
+    # « réessayer » ne ferait rien pendant une heure.
+    force_retry = bool(retry_report)
+    jobs = max(1, min(int(getattr(args, "jobs", default_identify_jobs())
+                        or 1), 4))
+    cached_entries = {path: lookup_cache.get(path) for path in pending}
+    fresh = [path for path in pending if cached_entries[path] is None]
+    if jobs > 1 and fresh:
+        log(f"({jobs} empreintes calculées en avance, requêtes une à une)")
+    computed = fingerprints_ahead(fresh, jobs, fpcalc) if fresh else iter(())
+
     ok = no_match = failed = cached_hits = 0
     failures: list = []
     meta_pending: list = []
     for i, path in enumerate(pending, 1):
         name = os.path.relpath(path, out_root)
-        probe = ffprobe_json(path)
-        dur = duration_seconds(probe)
         log(f"  [{i}/{len(pending)}] {name}")
         t0 = time.monotonic()
-        cached = lookup_cache.get(path)
+        cached = cached_entries[path]
         # Clé d'avant taggage : audio.save() change taille et mtime, donc
         # l'entrée écrite ensuite porte une autre clé (voir drop_key plus bas).
         cache_key = lookup_cache.key(path)
@@ -2266,7 +2447,7 @@ def cmd_identify(args, compress_result=None):
             genre = cached.get("genre") or ""
             group_id = cached.get("group_id") or ""
             missing = missing_fields(cached)
-            if group_id and missing and meta_retry_due(cached):
+            if group_id and missing and (force_retry or meta_retry_due(cached)):
                 # Seuls les champs manquants sont redemandés : ni empreinte ni
                 # requête AcoustID, et rien à tenter si l'hôte est coupé.
                 extra_year, extra_genre = fetch_group_extras(
@@ -2279,18 +2460,21 @@ def cmd_identify(args, compress_result=None):
                     log("      (année et genre complétés depuis MusicBrainz)")
                 cached = mark_meta_retry(cached)
             entry = cached
-            cover = fetch_cover(group_id, cover_dir)
+            cover = (None if has_embedded_cover(path)
+                     else fetch_cover(group_id, cover_dir))
             log("      (cache : empreinte et requêtes évitées)")
         else:
-            try:
-                fp = fingerprint(path, dur, fpcalc)
-            except RuntimeError as e:
-                log(f"      empreinte impossible : {e}")
+            computed_path, values, error = next(computed)
+            if computed_path != path:      # ne doit jamais arriver
+                values, error = None, RuntimeError("pipeline désynchronisé")
+            if error is not None:
+                log(f"      empreinte impossible : {error}")
                 failed += 1
                 failures.append({"source": None, "output": name,
                                  "stage": "identify",
-                                 "reason": f"empreinte impossible : {e}"})
+                                 "reason": f"empreinte impossible : {error}"})
                 continue
+            dur, fp = values
             root = acoustid_lookup(fp, dur)
             if root.get("status") != "ok":
                 failed += 1
@@ -2325,6 +2509,8 @@ def cmd_identify(args, compress_result=None):
             album, year, genre, cover, group_id = fetch_album_info(
                 rec, needs_year=needs_year, needs_genre=needs_genre,
                 cover_dir=cover_dir,
+                # Une pochette déjà embarquée évite un téléchargement.
+                need_cover=not has_embedded_cover(path),
             )
             year = year or src_year
             genre = genre or src_genre
@@ -2404,6 +2590,8 @@ def cmd_identify(args, compress_result=None):
         summary += f", {cached_hits} depuis le cache"
     if already_tagged:
         summary += f", {already_tagged} déjà tagués ignorés"
+    if skipped_artists:
+        summary += f", {skipped_artists} ignorés (artiste exclu)"
     elapsed_id = time.monotonic() - t_start
     log(summary
         + (f" — {elapsed_id:.1f} s" if ok + no_match + failed else ""))
@@ -2415,6 +2603,7 @@ def cmd_identify(args, compress_result=None):
                        "summary": {"tagged": ok, "no_match": no_match,
                                    "failed": failed, "cached": cached_hits,
                                    "already_tagged": already_tagged,
+                                   "skipped_artists": skipped_artists,
                                    "meta_pending": len(meta_pending)},
                        "failures": failures,
                        "meta_pending": meta_pending,
@@ -2468,6 +2657,12 @@ def main():
 
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
     add_common(p)
+    p.add_argument("--jobs", type=int, default=default_identify_jobs(), metavar="N",
+                   help="empreintes calculées en parallèle (défaut : min(4, "
+                        "cœurs)) — les requêtes restent une à une")
+    p.add_argument("--skip-artist", dest="skip_artist", action="append",
+                   metavar="NOM",
+                   help="ne jamais identifier cet artiste (répétable)")
     p.add_argument("--dry-run", action="store_true")
 
     p = sub.add_parser("compressidentify", help="compress puis identify (taggage + compression)")
@@ -2486,6 +2681,9 @@ def main():
                         "entrées de manifeste orphelines (rien n'est supprimé)")
     p.add_argument("--prune-delete", dest="prune_delete", action="store_true",
                    help="supprimer réellement ces copies (implique --prune)")
+    p.add_argument("--skip-artist", dest="skip_artist", action="append",
+                   metavar="NOM",
+                   help="ne jamais identifier cet artiste (répétable)")
     p.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()

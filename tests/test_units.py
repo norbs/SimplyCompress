@@ -1102,3 +1102,247 @@ def test_gui_prune_helpers_and_metadata_retry_args(tmp_path, monkeypatch):
     assert gui.metadata_retry_args("r.json", []) == []
     assert gui.metadata_retry_args("r.json", [{"output": "x.ogg"}]) == \
         ["--retry-report", "r.json"]
+
+
+# ---------------------------------------------------------------------------
+# Identification : artistes exclus, pipeline d'empreintes, reprise forcée
+# ---------------------------------------------------------------------------
+
+def _identify(src, out, report, monkeypatch, *extra):
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "identify", str(src),
+                         "-o", str(out), "--report", str(report), *extra])
+    sc.main()
+    with open(str(report), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _stub_identification(monkeypatch, called):
+    monkeypatch.setattr(sc, "find_fpcalc", lambda: "fpcalc")
+    monkeypatch.setattr(sc, "fingerprint",
+                        lambda path, dur, fpcalc: called.append(path) or "FP")
+    monkeypatch.setattr(sc, "acoustid_lookup", lambda fp, dur: {
+        "status": "ok",
+        "results": [{"score": 0.9, "recordings": [
+            {"title": "Titre", "artists": [{"name": "Artiste"}],
+             "duration": 1}]}]})
+    monkeypatch.setattr(sc, "fetch_album_info",
+                        lambda rec, **kw: (None, "", "", None, ""))
+
+
+def test_artist_blocklist_skips_identification(tmp_path, monkeypatch):
+    # La liste vit dans un fichier de configuration, pas dans le code.
+    config = tmp_path / "skip_artists.txt"
+    config.write_text("# disques parlés\n\nPierre Desproges  # comique\n",
+                      encoding="utf-8")
+    monkeypatch.setattr(sc, "skip_artists_paths", lambda: [str(config)])
+    assert sc.load_skip_artists() == {"Pierre Desproges"}
+
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+
+    copies = sorted(out.glob("*.ogg"))
+    for path, artist in zip(copies, ["Pierre Desproges", "Autre Artiste"]):
+        audio = sc.MutagenFile(str(path), easy=True)
+        audio["artist"] = artist
+        audio["title"] = "Titre"
+        audio.save()
+
+    called = []
+    _stub_identification(monkeypatch, called)
+    data = _identify(src, out, tmp_path / "id.json", monkeypatch)
+
+    # Le disque parlé n'est même pas empreinté ; l'autre copie l'est.
+    assert called == [str(copies[1])]
+    assert data["summary"]["skipped_artists"] == 1
+    assert data["summary"]["tagged"] == 1
+
+
+def test_normalize_artist_and_extra_skip_list(tmp_path, monkeypatch):
+    assert sc.normalize_artist("  Pierre Desproges ") == "pierre desproges"
+    assert sc.normalize_artist("Jean-François") == "jean-francois"
+
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = sorted(out.glob("*.ogg"))[0]
+    audio = sc.MutagenFile(str(copy), easy=True)
+    audio["artist"] = "Gérard Depardieu"
+    audio["title"] = "Titre"
+    audio.save()
+
+    assert sc.ignored_artist(str(copy), ("Pierre Desproges",)) == ""
+    assert sc.ignored_artist(str(copy), ("Gerard Depardieu",)) == "Gérard Depardieu"
+    # Aucun nom configuré : rien n'est exclu.
+    assert sc.ignored_artist(str(copy)) == ""
+    monkeypatch.setattr(sc, "skip_artists_paths", lambda: [])
+    assert sc.load_skip_artists() == set()
+
+
+def test_fingerprints_ahead_keeps_order_and_overlaps(monkeypatch):
+    def slow(path, fpcalc):
+        time.sleep(0.12)
+        return (1, f"FP-{path}")
+
+    monkeypatch.setattr(sc, "probe_and_fingerprint", slow)
+    paths = [f"p{i}" for i in range(6)]
+    started = time.monotonic()
+    got = list(sc.fingerprints_ahead(paths, 3, "fpcalc"))
+    elapsed = time.monotonic() - started
+
+    assert [item[0] for item in got] == paths        # ordre des fichiers
+    assert all(values == (1, f"FP-{path}") and error is None
+               for path, values, error in got)
+    assert elapsed < 0.55          # recouvrement réel (sériel : 0.72 s)
+
+
+def test_fingerprints_ahead_reports_errors(monkeypatch):
+    def boom(path, fpcalc):
+        if path == "b":
+            raise RuntimeError("fpcalc failed")
+        return (1, "FP")
+
+    monkeypatch.setattr(sc, "probe_and_fingerprint", boom)
+    got = list(sc.fingerprints_ahead(["a", "b", "c"], 2, "fpcalc"))
+    assert [item[0] for item in got] == ["a", "b", "c"]
+    assert got[1][1] is None and "fpcalc failed" in str(got[1][2])
+
+
+def test_retry_report_bypasses_pending_backoff(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = sorted(out.glob("*.ogg"))[0]
+
+    entry = {"title": "Titre", "artist": "Artiste", "album": "", "year": "",
+             "genre": "", "score": 0.9, "delta": 0, "group_id": "gid",
+             "pending": ["album", "year", "genre"], "meta_attempts": 1}
+
+    def arm_cache():
+        cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+        cache.put(str(copy), dict(entry, meta_next_try=int(time.time()) + 3600))
+        cache.save()
+
+    calls = []
+    monkeypatch.setattr(sc, "fetch_group_extras",
+                        lambda gid, **kw: calls.append(gid) or ("1990", "Rock"))
+    monkeypatch.setattr(sc, "fetch_cover", lambda *a, **k: None)
+
+    arm_cache()
+    first = _identify(src, out, tmp_path / "a.json", monkeypatch)
+    assert first["summary"]["cached"] == 1
+    assert calls == []             # backoff d'une heure respecté
+
+    arm_cache()
+    retry = tmp_path / "retry.json"
+    retry.write_text(json.dumps({"version": 1, "failures": [], "meta_pending": [
+        {"output": "00.ogg", "fields": ["year", "genre"]}]}), encoding="utf-8")
+    second = _identify(src, out, tmp_path / "b.json", monkeypatch,
+                       "--retry-report", str(retry))
+    assert calls == ["gid"]        # reprise explicite : backoff ignoré
+    assert second["summary"]["meta_pending"] == 0     # année et genre obtenus
+    audio = sc.MutagenFile(str(copy), easy=True)
+    assert str(audio["date"][0]).startswith("1990")
+    assert audio["genre"][0] == "Rock"
+
+
+def test_embedded_cover_skips_the_download(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = sorted(out.glob("*.ogg"))[0]
+    assert sc.has_embedded_cover(str(copy)) is False
+
+    sc.set_cover(str(copy), b"\xff\xd8\xff\xe0fake-jpeg")
+    assert sc.has_embedded_cover(str(copy)) is True
+
+    monkeypatch.setattr(sc, "fetch_cover",
+                        lambda *a, **k: pytest.fail("pochette téléchargée"))
+    rec = {"releasegroups": [{"id": "gid", "title": "Alb",
+                              "first-release-date": "1990"}]}
+    album, year, genre, cover, gid = sc.fetch_album_info(
+        rec, needs_year=False, needs_genre=False, need_cover=False)
+    assert (album, year, genre, cover, gid) == ("Alb", "1990", "", None, "gid")
+
+
+def test_lookup_cache_sweep_keeps_fresh_entries(tmp_path):
+    """Régression : le sweep coupait mal la clé et vidait tout le cache."""
+    out = tmp_path / "out"
+    out.mkdir()
+    copy = out / "00.ogg"
+    copy.write_bytes(b"x" * 100)
+    cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    cache.put(str(copy), {"title": "T", "group_id": "gid"})
+    cache.save()
+
+    reloaded = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    assert reloaded.sweep() == 0                  # entrée valide conservée
+    assert reloaded.get(str(copy))["group_id"] == "gid"
+
+    # Une copie disparue ou retaguée (nouvelle clé) est bien oubliée.
+    cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    copy.write_bytes(b"x" * 200)
+    assert cache.sweep() == 1
+    os.remove(str(copy))
+    assert cache.sweep() == 0
+
+
+def test_artist_comes_from_the_original_when_the_copy_has_no_tag(tmp_path,
+                                                                 monkeypatch,
+                                                                 capsys):
+    config = tmp_path / "skip_artists.txt"
+    config.write_text("Pierre Desproges\n", encoding="utf-8")
+    monkeypatch.setattr(sc, "skip_artists_paths", lambda: [str(config)])
+
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    wav = _wav(src / "00.wav", seconds=0.4, rate=44100)
+    flac = src / "00.flac"
+    _ffmpeg("-i", wav, "-c:a", "flac", flac)
+    os.remove(wav)
+    original = sc.MutagenFile(str(flac), easy=True)
+    original["artist"] = "Pierre Desproges"
+    original["title"] = "Le Petit Chimiste"
+    original.save()
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = sorted(out.glob("*.ogg"))[0]
+
+    # La copie a bien hérité de l'artiste par recopie des balises…
+    assert sc.file_artist_names(str(copy))[:1] == ["Pierre Desproges"]
+
+    # … mais si elle n'en porte plus (taggage échoué, copie d'un vieux
+    # passage), l'original via le manifeste décide quand même.
+    audio = sc.MutagenFile(str(copy), easy=True)
+    audio.pop("artist", None)
+    audio.save()
+    assert sc.file_artist_names(str(copy)) == []
+    assert sc.ignored_artist(str(copy), {"Pierre Desproges"}) == ""
+    assert sc.ignored_artist(str(copy), {"Pierre Desproges"},
+                             str(flac)) == "Pierre Desproges"
+
+    called = []
+    _stub_identification(monkeypatch, called)
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "identify", str(src),
+                         "-o", str(out), "--report",
+                         str(tmp_path / "id.json")])
+    sc.main()
+    text = capsys.readouterr().out
+    assert called == []                       # ni empreinte ni requête
+    assert "1 copie(s) de « Pierre Desproges » ignorée(s)" in text

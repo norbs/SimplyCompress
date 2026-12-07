@@ -122,7 +122,25 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   laisse en suspens, au lieu de toute la bibliothèque : les échecs, et les
   copies aux métadonnées incomplètes (`meta_pending`, année/genre manquants),
   retrouvées via le manifeste. `compressidentify --retry-report` redemande
-  ainsi le seul tag manquant sans réencoder ni re-sonder le reste.
+  ainsi le seul tag manquant sans réencoder ni re-sonder le reste. Une reprise
+  explicite **ignore le backoff** d'une heure : sans cela le bouton
+  « réessayer » ne ferait rien tant que l'heure n'est pas écoulée.
+- `identify --jobs N` — identification en **pipeline** : les empreintes
+  `fpcalc` des copies suivantes sont calculées d'avance (2 × N en avance,
+  défaut `min(4, cœurs)`) pendant que le fil principal interroge AcoustID et
+  MusicBrainz. Les requêtes restent une à une (la cadence MusicBrainz est une
+  limite), donc aucune rafale et le journal reste dans l'ordre des fichiers.
+- `identify --skip-artist NOM` — ne jamais identifier cet artiste (répétable,
+  sans toucher au fichier de configuration). La liste des artistes exclus vit
+  **hors du code**, dans `skip_artists.txt` : un nom par ligne, `#` pour
+  commenter, cherché d'abord à côté du script, puis dans
+  `~/.music_compress/skip_artists.txt`. La comparaison ignore casse et accents.
+  Ces copies ne sont ni empreintées, ni interrogées, ni retaguées (comptées
+  `skipped_artists` dans le rapport) : utile aux disques parlés, que
+  MusicBrainz rapproche d'enregistrements musicaux et que l'identification
+  affublait de fausses balises. L'artiste est lu sur la copie et, si elle n'a
+  aucune balise (taggage raté, vieille copie), sur son **original via le
+  manifeste**.
 - `--prune` — liste, en fin de passage, les copies de sortie dont la source a
   disparu et les entrées de manifeste orphelines. `--prune --prune-delete`
   les supprime ; sans `--prune-delete` rien n'est touché (`--dry-run` par
@@ -154,8 +172,12 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   copie ni à chaque passage.
 - Une copie dont les tags sont déjà justes n'est pas réécrite, ce qui garde sa
   clé de cache (taille/mtime) stable d'un passage à l'autre.
+- Une pochette déjà embarquée dans la copie n'est pas retéléchargée (utile aux
+  originaux recopiés tels quels, qui portent déjà la leur).
 - Au démarrage, les entrées de cache orphelines (fichier disparu ou retagué)
-  sont oubliées automatiquement.
+  sont oubliées automatiquement — les entrées **valides**, elles, sont
+  conservées : une erreur de découpage de clé les jetait toutes à chaque
+  passage, ce qui refaisait toutes les empreintes à chaque exécution.
 
 ## Clé AcoustID (identification)
 

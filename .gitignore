@@ -7,3 +7,4 @@ report.json
 .simplyconvert_report.json
 *.bad
 acoustid.key
+skip_artists.txt
