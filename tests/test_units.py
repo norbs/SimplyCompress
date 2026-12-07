@@ -1015,3 +1015,90 @@ def test_prune_lists_then_deletes_orphan_copies(tmp_path, monkeypatch):
     again = _run_compress(src, out, report, monkeypatch, "--prune")
     assert again["prune"] == {"copies": [], "manifest_entries": [],
                               "deleted": False}
+
+
+# ---------------------------------------------------------------------------
+# Restes de plantage (.part), sous-commande prune et boutons du GUI
+# ---------------------------------------------------------------------------
+
+def test_compress_removes_leftover_part_files(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    (src / "Sub").mkdir(parents=True)
+    out.mkdir()
+    _wav(src / "Sub" / "00.wav", seconds=0.4, rate=44100)
+    # Restes d'un passage tué : à la racine et dans un sous-dossier.
+    (out / "vieux.ogg.part").write_bytes(b"x" * 100)
+    (out / "Sub").mkdir()
+    (out / "Sub" / "autre.ogg.part").write_bytes(b"y" * 100)
+    garde = out / "garde.ogg.part.txt"
+    garde.write_bytes(b"z")
+
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    assert list(out.rglob("*.part")) == []
+    assert garde.exists()                 # seule l'extension .part est visée
+    assert (out / "Sub" / "00.ogg").exists()
+
+
+def test_prune_subcommand_lists_then_deletes(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    (src / "01.wav").unlink()
+
+    report = tmp_path / "prune.json"
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "prune", str(src), "-o", str(out),
+                         "--report", str(report)])
+    sc.main()
+    plan = json.loads(report.read_text(encoding="utf-8"))
+    assert plan["command"] == "prune"
+    assert plan["prune"] == {"copies": ["01.ogg"],
+                             "manifest_entries": ["01.wav"],
+                             "deleted": False}
+    assert (out / "01.ogg").exists()      # simple liste : rien supprimé
+
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "prune", str(src), "-o", str(out),
+                         "--report", str(report), "--delete"])
+    sc.main()
+    plan = json.loads(report.read_text(encoding="utf-8"))
+    assert plan["prune"]["deleted"] is True
+    assert not (out / "01.ogg").exists()
+    assert (out / "00.ogg").exists()
+    assert (src / "00.wav").exists()
+
+
+def test_gui_prune_helpers_and_metadata_retry_args(tmp_path, monkeypatch):
+    if gui is None:
+        pytest.skip("tkinter indisponible")
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    (src / "01.wav").unlink()
+
+    # Le balayage ne supprime rien : c'est ce que le bouton NETTOYER montre
+    # avant de demander confirmation.
+    plan, lines = gui.run_prune(str(src), str(out))
+    assert plan["copies"] == ["01.ogg"]
+    assert plan["deleted"] is False
+    assert (out / "01.ogg").exists()
+    assert any("copie orpheline" in line for line in lines)
+
+    done, _ = gui.run_prune(str(src), str(out), delete=True)
+    assert done["deleted"] is True
+    assert not (out / "01.ogg").exists()
+
+    assert "--delete" in gui.prune_command("s", "o", "r.json", delete=True)
+    assert "--delete" not in gui.prune_command("s", "o", "r.json")
+    assert gui.metadata_retry_args("r.json", []) == []
+    assert gui.metadata_retry_args("r.json", [{"output": "x.ogg"}]) == \
+        ["--retry-report", "r.json"]

@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -72,6 +73,52 @@ MAX_LOG_LINES = 15_000
 # donc il suit la même règle de repli (dossier de l'app ou ~/.music_compress).
 def default_report_path() -> str:
     return os.path.join(os.path.dirname(SETTINGS_PATH), "report.json")
+
+
+def prune_command(src: str, out: str, report: str, delete: bool = False) -> list:
+    """Commande de balayage des copies sans source (`prune`).
+
+    Sans `delete`, le moteur ne fait que lister : le dossier de sortie n'est
+    pas modifié avant l'accord de l'utilisateur.
+    """
+    cmd = [sys.executable, "-u", SCRIPT, "prune", src, "-o", out,
+           "--report", report]
+    if delete:
+        cmd.append("--delete")
+    return cmd
+
+
+def default_prune_report() -> str:
+    return os.path.join(tempfile.gettempdir(), "simplyconvert_prune.json")
+
+
+def run_prune(src: str, out: str, report: str = "", delete: bool = False):
+    """Lance le balayage : renvoie (plan, lignes du journal)."""
+    report = report or default_prune_report()
+    try:
+        os.remove(report)
+    except OSError:
+        pass
+    result = subprocess.run(prune_command(src, out, report, delete),
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace")
+    lines = (result.stdout or "").splitlines()
+    plan: dict = {}
+    try:
+        with open(report, encoding="utf-8") as f:
+            plan = (json.load(f).get("prune") or {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    return plan, lines
+
+
+def metadata_retry_args(report_path: str, pending: list) -> list:
+    """Arguments de reprise des seules métadonnées incomplètes.
+
+    Aucun réencodage : la reprise passe par `identify`, qui ne redemande que
+    l'année/le genre manquants des copies listées par le rapport.
+    """
+    return ["--retry-report", report_path] if pending else []
 
 
 # Mots qui signalent une ligne d'erreur du moteur dans le journal.
@@ -438,6 +485,25 @@ class App(tk.Tk):
                                    cursor="hand2")
         self.cache_btn.pack(side="left", padx=(8, 0))
 
+        # Deuxième rangée : reprise des seules métadonnées manquantes (aucun
+        # réencodage) et nettoyage des copies dont la source a disparu.
+        more = tk.Frame(frm, bg=BG)
+        more.pack(pady=(0, 8))
+        self.meta_btn = tk.Button(more, text="RÉESSAYER LES MÉTADONNÉES",
+                                  command=self.retry_metadata,
+                                  bg=PANEL, fg=TEXT, activebackground=BG,
+                                  activeforeground=TEXT, relief="flat",
+                                  font=("TkDefaultFont", 11), padx=16, pady=6,
+                                  state="disabled")
+        self.meta_btn.pack(side="left", padx=(0, 8))
+        self.prune_btn = tk.Button(more, text="NETTOYER",
+                                   command=self.prune_copies,
+                                   bg=PANEL, fg=TEXT, activebackground=BG,
+                                   activeforeground=TEXT, relief="flat",
+                                   font=("TkDefaultFont", 11), padx=16, pady=6,
+                                   cursor="hand2")
+        self.prune_btn.pack(side="left")
+
         # ------------------------------------------------------------------
         # Progression + annulation
         # ------------------------------------------------------------------
@@ -768,6 +834,8 @@ class App(tk.Tk):
                 fg="#FF8A80" if self._failures else "#FFC857")
             self.retry_btn.configure(
                 state="normal" if self._failures else "disabled")
+            self.meta_btn.configure(
+                state="normal" if self.meta_pending else "disabled")
         except tk.TclError:
             pass        # fenêtre déjà fermée
 
@@ -782,7 +850,58 @@ class App(tk.Tk):
             return
         self.apply(extra=["--retry-report", self.report_path])
 
-    def apply(self, extra=None):
+    def retry_metadata(self):
+        """Redemande les seuls champs manquants (année/genre) des copies.
+
+        Passe en mode `identify` : rien n'est réencodé, seules les requêtes
+        laissées en suspens par un 503 (ou une absence de correspondance)
+        sont rejouées.
+        """
+        if self.proc and self.proc.poll() is None:
+            return
+        extra = metadata_retry_args(getattr(self, "report_path", ""),
+                                    getattr(self, "meta_pending", []))
+        if not extra or not os.path.isfile(extra[1]):
+            self.q.put("— aucune métadonnée incomplète à reprendre —")
+            return
+        self.apply(extra=extra, mode="identify")
+
+    def prune_copies(self):
+        """Liste les copies sans source, puis les supprime après accord."""
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("SimplyConvert",
+                                "Un traitement est déjà en cours.")
+            return
+        src = self.src_var.get().strip()
+        out = self.out_var.get().strip()
+        if not src or not os.path.isdir(src) or not out or not os.path.isdir(out):
+            self.q.put("— nettoyage impossible : dossiers source et de sortie "
+                       "requis —")
+            return
+        self.q.put("— recherche des copies sans source… —")
+        plan, lines = run_prune(src, out)
+        for line in lines:
+            self.q.put(line)
+        copies = plan.get("copies") or []
+        entries = plan.get("manifest_entries") or []
+        if not copies and not entries:
+            self.q.put("— rien à nettoyer —")
+            return
+        if not messagebox.askyesno(
+                "SimplyConvert",
+                f"Supprimer {len(copies)} copie(s) de sortie dont la source a "
+                f"disparu, et {len(entries)} entrée(s) de manifeste ?\n\n"
+                "Seul le dossier de sortie est modifié ; les originaux ne sont "
+                "jamais touchés."):
+            self.q.put("— nettoyage annulé, rien n'a été supprimé —")
+            return
+        done, lines = run_prune(src, out, delete=True)
+        for line in lines:
+            self.q.put(line)
+        self.q.put(f"— nettoyage terminé : {len(done.get('copies') or [])} "
+                   "copie(s) supprimée(s) —")
+
+    def apply(self, extra=None, mode=None):
         src = self.src_var.get().strip()
         out = self.out_var.get().strip()
         if not src or not os.path.isdir(src):
@@ -808,12 +927,14 @@ class App(tk.Tk):
             except OSError:
                 pass
         self._failures = []
+        self.meta_pending = []
         self.fail_lbl.configure(text="")
         self.retry_btn.configure(state="disabled")
+        self.meta_btn.configure(state="disabled")
         self.last_lbl.configure(text="")
         self.t_start = time.monotonic()
 
-        mode = self.mode_var.get()
+        mode = mode or self.mode_var.get()
         cmd = [sys.executable, "-u", SCRIPT, mode, src, "-o", out,
                "--report", self.report_path]
         # Bitrate / auto-volume / speed / cores only exist for the compress

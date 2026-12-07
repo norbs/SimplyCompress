@@ -40,9 +40,16 @@ journal. Après : **OUVRIR LE DOSSIER** pour la sortie, et **RÉESSAYER LES
 - **PAUSE / REPRENDRE** suspend le moteur et ses `ffmpeg` (groupe de
   processus, POSIX) ; l'annulation réveille le processus avant de l'arrêter.
   Sous Windows, la pause n'est pas disponible et le dit dans le journal.
+- **RÉESSAYER LES MÉTADONNÉES** ne rejoue que les copies dont l'année ou le
+  genre manque encore (`meta_pending` du rapport). Il passe par `identify` :
+  aucune conversion ni empreinte refaite, juste les requêtes en suspens.
 - **VIDER LE CACHE** supprime le cache d'identification du dossier de sortie
   (empreintes/requêtes et pochettes) après confirmation ; ni les originaux ni
   les copies ne sont touchés.
+- **NETTOYER** liste les copies de sortie dont la source a disparu et les
+  entrées de manifeste orphelines, affiche la liste dans le journal puis, après
+  confirmation, les supprime (`prune` / `--delete`). Annuler ne supprime rien ;
+  les originaux ne sont jamais touchés.
 - Le journal est borné à 15 000 lignes, avec un menu (clic droit) pour le
   copier ou l'enregistrer ; une ligne `⏳ fichier · 12 s` indique en permanence
   le fichier en cours, sans ajouter de lignes au journal pendant un long
@@ -69,6 +76,9 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   with quality on par with CBR, so it is what the tool uses.
 - `identify` — fingerprint + tag artist/title/album/date/cover on the
   **copies** (converted files and copied originals)
+- `prune` — liste les copies de sortie dont la source a disparu et les entrées
+  de manifeste orphelines ; `--delete` les supprime. Sans `--delete`, rien
+  n'est modifié. Seul le dossier de sortie est touché, jamais les originaux.
 - `compressidentify` — both in one pass
 - `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
   laissé libre à la machine).
@@ -100,7 +110,8 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   chaque exécution. Le manifeste est réécrit **pendant** le passage (toutes les
   200 copies ou toutes les 60 s, écriture atomique `tmp` + `rename`, plus une
   écriture finale) : un Ctrl-C, un Stop ou un plantage ne perd plus les
-  conversions déjà faites.
+  conversions déjà faites. Les `*.part` laissés par un arrêt brutal sont
+  supprimés au démarrage du passage suivant (le compteur est journalisé).
 - garde-fous avant le premier fichier : une sortie égale à la source, ou à
   l'intérieur d'elle (et l'inverse), est refusée ; l'espace disque nécessaire
   est estimé et comparé au libre avant de démarrer.

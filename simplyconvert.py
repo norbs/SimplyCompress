@@ -397,6 +397,27 @@ def write_manifest_atomic(manifest_path: str, manifest: dict,
     os.replace(tmp_manifest, manifest_path)
 
 
+def cleanup_partials(out_root: str) -> int:
+    """Supprime les « *.part » laissés par un passage tué (kill -9, coupure).
+
+    Un `convert_to_ogg` interrompu nettoie son fichier temporaire, mais un
+    arrêt brutal ne le peut pas : ces morceaux ne servent plus à rien et
+    peuvent peser lourd. Seul le dossier de sortie est parcouru.
+    """
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(out_root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if not fn.endswith(".part"):
+                continue
+            try:
+                os.remove(os.path.join(dirpath, fn))
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def find_orphans(src_root: str, out_root: str, manifest: dict):
     """Copies de sortie sans source, et entrées de manifeste périmées.
 
@@ -1266,6 +1287,40 @@ def _walk_meta_files(root: str, out_root: str):
                 yield os.path.join(dirpath, fn), rel_dir, stem, ext[1:].lower()
 
 
+def cmd_prune(args) -> dict:
+    """Nettoyage seul : copies sans source et entrées de manifeste périmées.
+
+    Sans `--delete`, seule une liste est produite : le dossier de sortie n'est
+    pas modifié (le GUI s'en sert pour demander confirmation).
+    """
+    if not args.output:
+        sys.exit("prune : précisez le dossier de sortie avec -o/--output "
+                 "(seules les copies y sont examinées)")
+    src_root = os.path.abspath(args.source)
+    out_root = os.path.abspath(args.output)
+    if not os.path.isdir(out_root):
+        log(f"Nettoyage : dossier de sortie absent ({out_root}), rien à faire")
+        plan = {"copies": [], "manifest_entries": [], "deleted": False}
+    else:
+        guard_paths(src_root, out_root)
+        manifest_path = os.path.join(out_root, MANIFEST_NAME)
+        try:
+            with open(manifest_path, encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+        plan = prune_outputs(src_root, out_root, manifest,
+                             delete=bool(getattr(args, "delete", False)))
+    return {"out_root": out_root,
+            "report": {"version": 1, "command": "prune",
+                       "source": src_root, "output": out_root,
+                       "elapsed_s": 0.0,
+                       "summary": {"orphan_copies": len(plan["copies"]),
+                                   "orphan_entries": len(plan["manifest_entries"]),
+                                   "deleted": plan["deleted"]},
+                       "failures": [], "prune": plan}}
+
+
 def cmd_compress(args) -> dict:
     if not args.output:
         sys.exit(f"{getattr(args, 'cmd', 'compress')} : précisez le dossier de "
@@ -1295,6 +1350,12 @@ def cmd_compress(args) -> dict:
             manifest = json.load(f)
     except (OSError, json.JSONDecodeError):
         manifest = {}
+
+    # Restes d'un passage tué : « Titre.ogg.part » n'a plus de sens ici.
+    stale_parts = cleanup_partials(out_root)
+    if stale_parts:
+        log(f"{stale_parts} fichier(s) partiel(s) d'un passage interrompu "
+            "supprimé(s)")
 
     t_start = time.monotonic()
     files = list(walk_library(src_root, out_root))
@@ -2397,6 +2458,14 @@ def main():
                    help="supprimer réellement ces copies (implique --prune)")
     p.add_argument("--dry-run", action="store_true")
 
+    p = sub.add_parser("prune", help="supprimer les copies de sortie sans source")
+    p.add_argument("source", help="dossier musical d'origine")
+    p.add_argument("-o", "--output", help="dossier de sortie (copies)")
+    p.add_argument("--report", metavar="FICHIER",
+                   help="rapport JSON du nettoyage")
+    p.add_argument("--delete", action="store_true",
+                   help="supprimer réellement (sans ce drapeau : simple liste)")
+
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
     add_common(p)
     p.add_argument("--dry-run", action="store_true")
@@ -2425,6 +2494,8 @@ def main():
         res = cmd_compress(args) or {}
     elif args.cmd == "identify":
         res = cmd_identify(args) or {}
+    elif args.cmd == "prune":
+        res = cmd_prune(args) or {}
     elif args.cmd == "compressidentify":
         res = cmd_compress(args) or {}
         identified = cmd_identify(args, compress_result=res) or {}
