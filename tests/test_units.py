@@ -11,6 +11,8 @@ les valeurs par défaut et le suivi du dossier de sortie.
 import json
 import os
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -463,3 +465,108 @@ def test_acoustid_key_resolution_order(tmp_path, monkeypatch):
     # La variable d'environnement gagne sur les deux fichiers.
     monkeypatch.setenv("ACOUSTID_CLIENT_KEY", "cle-env-factice")
     assert sc.resolve_acoustid_client() == "cle-env-factice"
+
+
+# ---------------------------------------------------------------------------
+# Réseau : reprise des 503 et disjoncteur par hôte (serveur local seulement)
+# ---------------------------------------------------------------------------
+
+class _FlakyHandler(BaseHTTPRequestHandler):
+    """Répond 503 aux `fail_times` premières requêtes, puis 200 en JSON."""
+
+    fail_times = 0
+    calls = 0
+
+    def do_GET(self):                # noqa: N802 - nom imposé par le module
+        cls = type(self)
+        cls.calls += 1
+        if cls.calls <= cls.fail_times:
+            self.send_response(503)
+            self.send_header("Retry-After", "0")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.dumps({"ok": True}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):    # pytest n'a pas besoin du journal HTTP
+        pass
+
+
+@pytest.fixture
+def flaky_server():
+    """Serveur HTTP sur 127.0.0.1 — aucun accès au réseau réel."""
+    started = []
+
+    def start(fail_times=0):
+        handler = type("Handler", (_FlakyHandler,),
+                       {"fail_times": fail_times, "calls": 0})
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        started.append(srv)
+        return srv, handler
+
+    yield start
+    for srv in started:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.fixture
+def fast_retries(monkeypatch):
+    """Délais nuls et disjoncteur neuf : test rapide et isolé."""
+    monkeypatch.setattr(sc, "RETRY_BASE_DELAY_SEC", 0.0)
+    monkeypatch.setattr(sc, "RETRY_BUDGET_SEC", 0.0)
+    monkeypatch.setattr(sc, "MB_RATE_LIMIT_SEC", 0.0)
+    monkeypatch.setattr(sc, "BREAKER", sc.HostBreaker())
+
+
+def test_http_get_json_retries_503_then_succeeds(flaky_server, fast_retries):
+    srv, handler = flaky_server(fail_times=2)
+    url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc?fmt=json"
+    assert sc.http_get_json(url) == {"ok": True}
+    assert handler.calls == 3                 # 503, 503, puis 200
+
+
+def test_breaker_stops_hammering_an_unavailable_host(flaky_server, fast_retries):
+    srv, handler = flaky_server(fail_times=10 ** 6)
+    url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc"
+    with pytest.raises(OSError):
+        sc.http_get_json(url)
+    assert handler.calls == sc.RETRY_ATTEMPTS     # tout le cycle a échoué
+    with pytest.raises(sc.CircuitOpen):           # hôte coupé
+        sc.http_get_json(url)
+    assert handler.calls == sc.RETRY_ATTEMPTS     # plus aucune requête émise
+
+
+def test_lookup_cache_keeps_the_per_field_status(tmp_path):
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    cache = sc.LookupCache(str(tmp_path / "cache.json"))
+    cache.put(str(src), {"title": "T", "artist": "A", "album": "Al",
+                         "year": "", "genre": "pop", "group_id": "g"})
+    entry = cache.get(str(src))
+    assert sc.missing_fields(entry) == ["year"]
+    entry["year"] = "1985"
+    sc.mark_meta_retry(entry)
+    cache.put(str(src), entry)
+    saved = cache.get(str(src))
+    assert sc.missing_fields(saved) == []         # plus rien à reprendre
+    assert "meta_next_try" not in saved
+
+
+def test_lookup_cache_backs_off_between_two_retries(tmp_path):
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    cache = sc.LookupCache(str(tmp_path / "cache.json"))
+    entry = sc.mark_meta_retry({"title": "T", "artist": "A", "album": "Al",
+                                "year": "", "genre": "", "group_id": "g"})
+    cache.put(str(src), entry)
+    saved = cache.get(str(src))
+    assert saved["meta_attempts"] == 1
+    assert sc.meta_retry_due(saved) is False      # repoussée d'une heure
+    assert sc.meta_retry_due(saved, now=saved["meta_next_try"] + 1) is True

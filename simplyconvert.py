@@ -33,12 +33,14 @@ import argparse
 import base64
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -129,6 +131,20 @@ DURATION_SLACK_SEC = 5           # duration-consistent candidates win
 FINGERPRINT_SECONDS = 120        # fpcalc default analysis length
 MB_UA = "SimplyConvert/1.0 (https://github.com/norbs/SimplyPlay)"
 MB_RATE_LIMIT_SEC = 1.1
+
+# Reprise réseau : seuls 429 et 5xx sont passagers ; un 404 (« pas de pochette »)
+# ou un 400 sont des réponses et ne sont jamais réessayés.
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+RETRY_ATTEMPTS = 4
+RETRY_BASE_DELAY_SEC = 1.0
+RETRY_MAX_DELAY_SEC = 30.0
+RETRY_BUDGET_SEC = 15.0        # attente maximale pour une seule requête
+# Disjoncteur : un cycle de reprise entièrement raté coupe l'hôte 5 min.
+BREAKER_THRESHOLD = RETRY_ATTEMPTS
+BREAKER_COOLDOWN_SEC = 300.0
+# Reprise des champs manquants d'un run à l'autre : 1 h, 2 h, 4 h… plafond 6 h.
+META_RETRY_BASE_SEC = 3600.0
+META_RETRY_MAX_SEC = 6 * 3600.0
 
 MANIFEST_NAME = ".simplyplay_manifest.json"
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
@@ -543,6 +559,36 @@ class LookupCache(RgCache):
             stored["at"] = int(time.time())
             self.data[self.key(src)] = stored
             self.dirty = True
+
+
+META_FIELDS = ("year", "genre")
+
+
+def missing_fields(record: dict) -> list:
+    """Statut par champ : ce que MusicBrainz n'a pas encore fourni."""
+    return [field for field in META_FIELDS
+            if not str(record.get(field) or "").strip()]
+
+
+def meta_retry_due(record: dict, now=None) -> bool:
+    """Une reprise n'est due que lorsque le backoff entre runs est écoulé."""
+    current = time.time() if now is None else now
+    return float(record.get("meta_next_try") or 0) <= current
+
+
+def mark_meta_retry(record: dict) -> dict:
+    """Après une reprise : champs encore manquants et prochain rendez-vous."""
+    record["pending"] = missing_fields(record)
+    if record["pending"]:
+        attempts = int(record.get("meta_attempts") or 0) + 1
+        delay = min(META_RETRY_BASE_SEC * 2 ** (attempts - 1),
+                    META_RETRY_MAX_SEC)
+        record["meta_attempts"] = attempts
+        record["meta_next_try"] = int(time.time() + delay)
+    else:
+        record.pop("meta_attempts", None)
+        record.pop("meta_next_try", None)
+    return record
 
 
 def measure_replaygain(src: str) -> tuple:
@@ -1288,13 +1334,109 @@ def cmd_compress(args) -> dict:
 _mb_last_call = 0.0
 
 
+class CircuitOpen(OSError):
+    """Hôte coupé par le disjoncteur : insister ne servirait à rien."""
+
+
+class HostBreaker:
+    """Disjoncteur par hôte.
+
+    Après `threshold` tentatives ratées d'affilée (429/5xx ou panne réseau),
+    l'hôte est coupé pendant `cooldown` : les morceaux suivants n'attendent
+    plus un backoff pour rien et l'encodage continue. À l'expiration, une
+    seule sonde passe : si elle échoue l'hôte se recoupe aussitôt, si elle
+    réussit le compteur repart à zéro. Une réponse définitive (404…) n'est pas
+    une panne et ne compte pas.
+    """
+
+    def __init__(self, threshold=BREAKER_THRESHOLD,
+                 cooldown=BREAKER_COOLDOWN_SEC):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.fails: dict = {}
+        self.open_until: dict = {}
+
+    def allow(self, host: str) -> bool:
+        until = self.open_until.get(host)
+        if until is None:
+            return True
+        if time.monotonic() < until:
+            return False
+        # Fenêtre écoulée : on laisse passer une sonde unique.
+        del self.open_until[host]
+        self.fails[host] = self.threshold
+        return True
+
+    def record(self, host: str, ok: bool) -> None:
+        if ok:
+            self.fails.pop(host, None)
+            self.open_until.pop(host, None)
+            return
+        fails = self.fails.get(host, 0) + 1
+        if fails >= self.threshold:
+            self.open_until[host] = time.monotonic() + self.cooldown
+            fails = 0
+        self.fails[host] = fails
+
+
+BREAKER = HostBreaker()
+
+
+def _request(url: str, *, data=None, headers=None, timeout=20) -> tuple:
+    """Requête HTTP avec reprise — seule porte de sortie réseau du script.
+
+    - 429/500/502/503/504 et pannes réseau : jusqu'à RETRY_ATTEMPTS essais,
+      backoff exponentiel (1 s, 2 s, 4 s…) avec jitter, `Retry-After`
+      respecté et budget total borné ; les autres codes remontent aussitôt.
+    - Disjoncteur appliqué avant chaque essai : un hôte durablement en panne
+      est coupé au lieu d'être martelé pour chaque morceau.
+    Renvoie (corps, type de contenu).
+    """
+    host = urllib.parse.urlsplit(url).netloc
+    merged = {"User-Agent": MB_UA}
+    merged.update(headers or {})
+    delay = RETRY_BASE_DELAY_SEC
+    spent = 0.0
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        if not BREAKER.allow(host):
+            raise CircuitOpen(f"{host} indisponible (disjoncteur ouvert)")
+        req = urllib.request.Request(url, data=data, headers=merged)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+                ctype = resp.headers.get_content_type()
+            BREAKER.record(host, True)
+            return body, ctype
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRY_STATUS:
+                raise                  # l'hôte répond : ce n'est pas une panne
+            BREAKER.record(host, False)
+            if attempt == RETRY_ATTEMPTS:
+                raise
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            try:
+                wait = float(retry_after) if retry_after else delay
+            except (TypeError, ValueError):
+                wait = delay
+        except (urllib.error.URLError, TimeoutError):
+            BREAKER.record(host, False)
+            if attempt == RETRY_ATTEMPTS:
+                raise
+            wait = delay
+        wait = min(wait, RETRY_MAX_DELAY_SEC)
+        wait += random.uniform(0, wait / 2)                 # jitter
+        wait = min(wait, max(RETRY_BUDGET_SEC - spent, 0.0))
+        time.sleep(wait)
+        spent += wait
+        delay = min(delay * 2, RETRY_MAX_DELAY_SEC)
+    raise CircuitOpen(f"{host} : reprise impossible")
+
+
 def http_post(url: str, body: str) -> dict:
-    req = urllib.request.Request(
+    raw, _ = _request(
         url, data=body.encode("utf-8"),
-        headers={"Content-Type": "application/x-www-form-urlencoded",
-                 "User-Agent": MB_UA})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        headers={"Content-Type": "application/x-www-form-urlencoded"})
+    return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def http_get_json(url: str) -> dict:
@@ -1303,9 +1445,8 @@ def http_get_json(url: str) -> dict:
     if wait > 0:
         time.sleep(wait)
     _mb_last_call = time.time()
-    req = urllib.request.Request(url, headers={"User-Agent": MB_UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    raw, _ = _request(url, headers={"Accept": "application/json"})
+    return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def find_fpcalc() -> str:
@@ -1401,16 +1542,45 @@ def fetch_cover(group_id: str):
     if not group_id:
         return None
     try:
-        req = urllib.request.Request(
-            f"https://coverartarchive.org/release-group/"
-            f"{urllib.parse.quote(group_id, safe='')}/front-250",
-            headers={"User-Agent": MB_UA})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            if resp.status == 200 and resp.headers.get_content_type().startswith("image/"):
-                return resp.read()
+        body, ctype = _request(
+            "https://coverartarchive.org/release-group/"
+            f"{urllib.parse.quote(group_id, safe='')}/front-250")
+        if ctype.startswith("image/"):
+            return body
     except OSError:
-        pass
+        pass                 # 404 = pas de pochette : réponse, pas une panne
     return None
+
+
+def fetch_group_extras(group_id: str, *, needs_year: bool = True,
+                       needs_genre: bool = True) -> tuple:
+    """Année et genre MusicBrainz d'un release-group (("", "") si indispo).
+
+    Champs indépendants : un 503 ne coûte que ces deux champs, jamais le
+    titre, l'album ni la pochette (qui vient du Cover Art Archive). Seul le
+    groupe est nécessaire, donc une copie déjà identifiée peut les redemander
+    sans nouvelle empreinte ni requête AcoustID.
+    """
+    year = genre = ""
+    if not group_id or not (needs_year or needs_genre):
+        return year, genre
+    try:
+        # Android requests both genre sources even when only year is missing;
+        # keep its MusicBrainz endpoint/query identical.
+        query = "?fmt=json&inc=genres%2Btags"
+        extras = http_get_json(
+            "https://musicbrainz.org/ws/2/release-group/"
+            f"{urllib.parse.quote(group_id, safe='')}{query}")
+        if needs_year:
+            extra_date = (extras.get("first-release-date") or "").strip()
+            if len(extra_date) >= 4 and extra_date[:4].isdigit():
+                year = extra_date[:4]
+        if needs_genre:
+            genre = pick_android_genre(extras.get("genres") or [],
+                                       extras.get("tags") or [])
+    except (OSError, json.JSONDecodeError) as e:
+        log(f"      MusicBrainz extras indisponibles : {e}")
+    return year, genre
 
 
 def fetch_album_info(
@@ -1445,22 +1615,10 @@ def fetch_album_info(
     # AcoustID often omits the date and does not carry genres. Android asks
     # MusicBrainz only for fields missing from the source audio.
     if group_id and (needs_year or needs_genre):
-        try:
-            # Android requests both genre sources even when only year is
-            # missing; keep its MusicBrainz endpoint/query identical.
-            query = "?fmt=json&inc=genres%2Btags"
-            extras = http_get_json(
-                "https://musicbrainz.org/ws/2/release-group/"
-                f"{urllib.parse.quote(group_id, safe='')}{query}")
-            if needs_year:
-                extra_date = (extras.get("first-release-date") or "").strip()
-                if len(extra_date) >= 4 and extra_date[:4].isdigit():
-                    year = extra_date[:4]
-            if needs_genre:
-                genre = pick_android_genre(extras.get("genres") or [],
-                                          extras.get("tags") or [])
-        except (OSError, json.JSONDecodeError) as e:
-            log(f"      MusicBrainz extras indisponibles : {e}")
+        extra_year, extra_genre = fetch_group_extras(
+            group_id, needs_year=needs_year, needs_genre=needs_genre)
+        year = extra_year or year
+        genre = extra_genre or genre
 
     return album, year, genre, fetch_cover(group_id), group_id
 
@@ -1650,7 +1808,21 @@ def cmd_identify(args, compress_result=None):
             album = cached.get("album") or ""
             year = cached.get("year") or ""
             genre = cached.get("genre") or ""
-            cover = fetch_cover(cached.get("group_id") or "")
+            group_id = cached.get("group_id") or ""
+            missing = missing_fields(cached)
+            if group_id and missing and meta_retry_due(cached):
+                # Seuls les champs manquants sont redemandés : ni empreinte ni
+                # requête AcoustID, et rien à tenter si l'hôte est coupé.
+                extra_year, extra_genre = fetch_group_extras(
+                    group_id, needs_year="year" in missing,
+                    needs_genre="genre" in missing)
+                year = year or extra_year
+                genre = genre or extra_genre
+                cached["year"], cached["genre"] = year, genre
+                if not missing_fields(cached):
+                    log("      (année et genre complétés depuis MusicBrainz)")
+                lookup_cache.put(path, mark_meta_retry(cached))
+            cover = fetch_cover(group_id)
             log("      (cache : empreinte et requêtes évitées)")
         else:
             try:
@@ -1690,10 +1862,13 @@ def cmd_identify(args, compress_result=None):
             album, year, genre, cover, group_id = fetch_album_info(
                 rec, needs_year=needs_year, needs_genre=needs_genre,
             )
-            lookup_cache.put(path, {"title": title, "artist": artist,
-                                    "album": album, "year": year,
-                                    "genre": genre, "score": round(score, 4),
-                                    "delta": delta, "group_id": group_id})
+            entry = {"title": title, "artist": artist, "album": album,
+                     "year": year, "genre": genre, "score": round(score, 4),
+                     "delta": delta, "group_id": group_id}
+            # Statut par champ : un 503 laisse « pending » à reprendre plus
+            # tard sans refaire empreinte ni requête AcoustID.
+            entry["pending"] = missing_fields(entry)
+            lookup_cache.put(path, entry)
         if args.dry_run:
             log(f"      (dry-run) « {title} » — {artist}"
                 + (f" — {album} ({year})" if album else "")
