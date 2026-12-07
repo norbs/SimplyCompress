@@ -478,6 +478,7 @@ class _FlakyHandler(BaseHTTPRequestHandler):
 
     fail_times = 0
     status = 200
+    retry_after = "0"
     calls = 0
 
     def do_GET(self):                # noqa: N802 - nom imposé par le module
@@ -485,7 +486,7 @@ class _FlakyHandler(BaseHTTPRequestHandler):
         cls.calls += 1
         if cls.calls <= cls.fail_times:
             self.send_response(503)
-            self.send_header("Retry-After", "0")
+            self.send_header("Retry-After", cls.retry_after)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -510,10 +511,10 @@ def flaky_server():
     """Serveur HTTP sur 127.0.0.1 — aucun accès au réseau réel."""
     started = []
 
-    def start(fail_times=0, status=200):
+    def start(fail_times=0, status=200, retry_after="0"):
         handler = type("Handler", (_FlakyHandler,),
                        {"fail_times": fail_times, "calls": 0,
-                        "status": status})
+                        "status": status, "retry_after": retry_after})
         srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         started.append(srv)
@@ -579,6 +580,17 @@ def test_lookup_cache_backs_off_between_two_retries(tmp_path):
     assert saved["meta_attempts"] == 1
     assert sc.meta_retry_due(saved) is False      # repoussée d'une heure
     assert sc.meta_retry_due(saved, now=saved["meta_next_try"] + 1) is True
+
+
+def test_retry_after_beyond_the_budget_stops_at_once(flaky_server, fast_retries,
+                                                     monkeypatch):
+    """Une pause demandée plus longue que le budget : inutile d'insister."""
+    monkeypatch.setattr(sc, "RETRY_BUDGET_SEC", 15.0)
+    srv, handler = flaky_server(fail_times=10 ** 6, retry_after="3600")
+    url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc"
+    with pytest.raises(OSError):
+        sc.http_get_json(url)
+    assert handler.calls == 1                  # pas quatre attentes d'une heure
 
 
 def test_404_is_not_retried_and_does_not_trip_the_breaker(flaky_server,
@@ -674,6 +686,14 @@ class _FakeText:
     def winfo_exists(self):
         return True
 
+    def index(self, spec):
+        return f"{len(self.lines) + 1}.0"     # fin du texte (après le \n final)
+
+    def delete(self, start, end):
+        first = int(str(start).split(".")[0]) - 1
+        last = int(str(end).split(".")[0]) - 1
+        del self.lines[first:last]
+
     def after(self, ms, callback):
         return "timer"
 
@@ -696,11 +716,74 @@ def test_log_pump_bounds_a_burst_and_keeps_one_scroll():
 
 
 @pytest.mark.skipif(gui is None, reason="tkinter indisponible")
-def test_heartbeat_line_marks_the_journal_as_alive():
+def test_log_is_trimmed_to_max_lines():
+    """Le journal Tk ne grossit pas sans fin, même sur une grosse bibliothèque."""
     widget = _FakeText()
     log = gui.ApplyLog(widget, queue.Queue())
-    log.last_insert = time.monotonic() - gui.HEARTBEAT_SEC - 1
-    assert time.monotonic() - log.last_insert >= gui.HEARTBEAT_SEC
-    log.note("      · en cours depuis 10 s")
-    assert "en cours depuis" in widget.lines[-1]
-    assert time.monotonic() - log.last_insert < gui.HEARTBEAT_SEC
+    total = gui.MAX_LOG_LINES + 500
+    for i in range(total):
+        log.q.put(f"ligne {i}")
+    for _ in range(total // gui.MAX_LINES_PER_PUMP + 2):
+        log.pump()
+    assert len(widget.lines) == gui.MAX_LOG_LINES
+    assert widget.lines[-1] == f"ligne {total - 1}\n"       # la fin est gardée
+    assert gui.MAX_LOG_LINES == 15_000
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_heartbeat_names_the_current_file_and_blinks():
+    """La ligne « en cours » change à chaque seconde (preuve de vie)."""
+    a = gui.heartbeat_text("Jazz/x.flac", 12.4, 1)
+    b = gui.heartbeat_text("Jazz/x.flac", 12.4, 2)
+    assert "Jazz/x.flac" in a and "12 s" in a
+    assert a != b                                   # l'icône alterne
+    assert "en cours" in gui.heartbeat_text("", 0, 1)
+
+
+def test_cover_cache_serves_the_next_copy_without_a_request(tmp_path,
+                                                            monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("aucune requête attendue : pochette en cache")
+
+    monkeypatch.setattr(sc, "_request", boom)
+    cover_dir = tmp_path / "covers"
+    cover_dir.mkdir()
+    (cover_dir / "gid-1.jpg").write_bytes(b"\xff\xd8jpeg")
+    assert sc.fetch_cover("gid-1", str(cover_dir)) == b"\xff\xd8jpeg"
+
+
+def test_placeholder_genre_is_never_used():
+    """« Inconnu » n'est ni repris de la source ni écrit depuis MusicBrainz."""
+    assert sc.is_placeholder_genre("Inconnu")
+    assert sc.is_placeholder_genre(" unknown ")
+    assert not sc.is_placeholder_genre("pop rock")
+    assert sc.pick_android_genre([], [{"name": "Inconnu", "count": 3}]) == ""
+    assert sc.pick_android_genre([{"name": "pop rock", "count": 1}], []) \
+        == "pop rock"
+
+
+def test_tags_up_to_date_ignores_fields_still_unknown():
+    """Un champ que l'identification n'a pas trouvé ne force pas une réécriture
+    (sinon la copie incomplète serait retaguée à chaque passage)."""
+    tags = {"title": ["T"], "artist": ["A"]}
+    assert sc.tags_up_to_date(tags, {"title": "T", "artist": "A",
+                                     "date": "", "genre": ""})
+    assert not sc.tags_up_to_date(tags, {"title": "T", "artist": "B"})
+    assert not sc.tags_up_to_date(tags, {"title": "T", "genre": "pop"})
+
+
+def test_cache_sweep_forgets_stale_keys(tmp_path):
+    """Une copie retaguée et un fichier disparu ne laissent pas d'orphelin."""
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    cache = sc.LookupCache(str(tmp_path / "cache.json"))
+    cache.put(str(src), {"title": "T"})
+    src.write_bytes(b"xx")                      # clé taille/mtime périmée
+    gone = tmp_path / "disparue.ogg"
+    gone.write_bytes(b"x")
+    cache.put(str(gone), {"title": "G"})
+    gone.unlink()
+
+    assert cache.sweep() == 2
+    assert cache.data == {}
+    assert cache.dirty is True

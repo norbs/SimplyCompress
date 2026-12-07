@@ -37,6 +37,17 @@ dry-run — and an **APPLIQUER** button with a live log, a progress bar and an
 temps restant estimé, dernier fichier terminé, erreurs colorées dans le
 journal. Après : **OUVRIR LE DOSSIER** pour la sortie, et **RÉESSAYER LES
 ÉCHECS** qui ne relance que les fichiers ratés (via le rapport du moteur).
+- **PAUSE / REPRENDRE** suspend le moteur et ses `ffmpeg` (groupe de
+  processus, POSIX) ; l'annulation réveille le processus avant de l'arrêter.
+  Sous Windows, la pause n'est pas disponible et le dit dans le journal.
+- **VIDER LE CACHE** supprime le cache d'identification du dossier de sortie
+  (empreintes/requêtes et pochettes) après confirmation ; ni les originaux ni
+  les copies ne sont touchés.
+- Le journal est borné à 15 000 lignes, avec un menu (clic droit) pour le
+  copier ou l'enregistrer ; une ligne `⏳ fichier · 12 s` indique en permanence
+  le fichier en cours, sans ajouter de lignes au journal pendant un long
+  encodage.
+
 Fermer la fenêtre pendant un traitement demande confirmation. Les réglages
 (dossiers, mode, débit, cœurs, options) sont
 mémorisés dans `gui.json`, à côté du script (fichier local, ignoré par git ; si
@@ -67,11 +78,19 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   et comptées dans le résumé, jamais supprimées.
 - les analyses ReplayGain et les identifications sont mises en cache dans le
   dossier de sortie (`.simplyconvert_rg_cache.json`,
-  `.simplyconvert_lookup_cache.json`) : relancer ne rejoue ni l'analyse ni les
-  requêtes AcoustID/MusicBrainz déjà faites. Caches versionnés, fusionnés
-  entre exécutions simultanées ; un fichier illisible est conservé en `.bad`
-  au lieu d'être vidé en silence, et les identifications de plus de 30 jours
-  sont oubliées.
+  `.simplyconvert_lookup_cache.json`, plus `.simplyconvert_covers/` pour les
+  pochettes) : relancer ne rejoue ni l'analyse, ni les requêtes
+  AcoustID/MusicBrainz, ni les téléchargements d'image déjà faits. Caches
+  versionnés, fusionnés entre exécutions simultanées ; un fichier illisible
+  est conservé en `.bad` au lieu d'être vidé en silence, et les identifications
+  de plus de 30 jours sont oubliées.
+- `--only-newer` — relance incrémentale : ne traite que les sources plus
+  récentes que leur copie. Un simple `stat` par fichier remplace la sonde
+  ffprobe et l'analyse ReplayGain, donc une relance sur une grosse
+  bibliothèque est quasi instantanée (0,17 s pour 3 pistes contre 4,7 s).
+  Sans ce drapeau, une copie devenue plus ancienne que sa source est
+  désormais **reconvertie** au lieu d'être sautée comme « destination
+  présente ».
 - une sortie déjà présente n'est **pas** crue sur parole : une copie vide,
   tronquée ou d'une autre durée est refaite (sinon une piste manquante
   passerait pour convertie à chaque reprise).
@@ -83,6 +102,34 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   `<sortie>/.simplyconvert_report.json`.
 - `--retry-report FICHIER` — ne retraite que les fichiers en échec de ce
   rapport, au lieu de toute la bibliothèque.
+
+## Réseau, reprise et métadonnées
+
+- Toute requête (AcoustID, MusicBrainz, Cover Art Archive) passe par une seule
+  couche : 429/5xx et pannes réseau sont retentés (4 essais, backoff 1/2/4 s
+  avec jitter), `Retry-After` est respecté, et une pause demandée au-delà de
+  15 s fait abandonner la copie au lieu d'attendre. Les réponses définitives
+  (404 « pas de pochette », 400) ne sont jamais réessayées.
+- Un disjoncteur par hôte coupe MusicBrainz 5 minutes après un cycle de
+  reprise entièrement raté : la bibliothèque ne paie pas un backoff par
+  morceau et l'identification AcoustID continue. À l'expiration, une seule
+  sonde repasse ; un 404 n'ouvre jamais le disjoncteur.
+- Un 503 ne coûte que l'année et le genre : ces champs sont suivis
+  individuellement (`pending` dans le cache). La copie est taguée quand même,
+  puis les champs manquants sont redemandés seuls au passage suivant — sans
+  nouvelle empreinte ni requête AcoustID — avec un backoff d'une heure, doublé
+  jusqu'à 6 h.
+- L'année et le genre déjà portés par l'original sont repris en priorité :
+  aucune requête MusicBrainz si la source les fournit.
+- Un genre sans contenu (« Inconnu », « unknown », « ? ») n'est ni recopié ni
+  conservé : la balise est retirée quand l'identification n'a rien de mieux.
+- Les pochettes sont mises en cache dans `<sortie>/.simplyconvert_covers/`,
+  une image par album : la même pochette n'est plus téléchargée pour chaque
+  copie ni à chaque passage.
+- Une copie dont les tags sont déjà justes n'est pas réécrite, ce qui garde sa
+  clé de cache (taille/mtime) stable d'un passage à l'autre.
+- Au démarrage, les entrées de cache orphelines (fichier disparu ou retagué)
+  sont oubliées automatiquement.
 
 ## Clé AcoustID (identification)
 

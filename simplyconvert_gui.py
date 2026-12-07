@@ -15,6 +15,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -54,14 +55,16 @@ SETTINGS_PATH = default_settings_path()
 
 # Le moteur journalise « [12/345] … » : c'est ce qui alimente la progression.
 PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]")
-# Le journal doit bouger au moins toutes les 5 s, même quand le moteur se tait
-# (encodage d'un long morceau, empreinte, requête réseau). Un rappel par
-# seconde et un battement à 4 s garantissent un écart maximal de 5 s.
+# L'appli doit montrer qu'elle travaille au moins toutes les 5 s : un rappel
+# par seconde réécrit la ligne « fichier en cours · temps écoulé ». Le journal,
+# lui, reste propre : il ne reçoit plus de lignes de battement.
 TICK_MS = 1000
-HEARTBEAT_SEC = 4.0
 # Lignes insérées par passage de la pompe : une rafale de milliers de lignes
 # gelait la fenêtre plusieurs secondes (défilement recalculé à chaque ligne).
 MAX_LINES_PER_PUMP = 400
+# Tk garde le journal en mémoire : au-delà, les plus anciennes lignes sont
+# oubliées (15 000 lignes ≈ plusieurs heures de traitement).
+MAX_LOG_LINES = 15_000
 
 
 # Rapport du dernier traitement, écrit par le moteur (--report) : il alimente
@@ -102,6 +105,12 @@ def last_file_from(line: str) -> str:
     if " : " in rest:
         rest = rest.rsplit(" : ", 1)[1].strip()
     return rest
+
+
+def heartbeat_text(name: str, elapsed: float, tick: int) -> str:
+    """Ligne « en cours » : l'icône alterne à chaque appel (preuve de vie)."""
+    icon = "⏳" if tick % 2 else "⌛"
+    return f"{icon} {name or 'en cours'} · {human_duration(elapsed)}"
 
 
 def human_duration(seconds: float) -> str:
@@ -193,7 +202,6 @@ class ApplyLog:
         # loop », et tout le suivi du traitement était perdu).
         self.on_line = on_line
         self.on_finished = on_finished
-        self.last_insert = time.monotonic()
         self.widget.tag_configure("dim", foreground=DIM)
         self.widget.tag_configure("err", foreground="#FF8A80")
         self.widget.tag_configure("ok", foreground="#8CE99A")
@@ -226,27 +234,20 @@ class ApplyLog:
             if inserted:
                 # Un seul défilement par lot : see() à chaque ligne rendait la
                 # fenêtre pâteuse dès que le moteur écrivait vite.
+                self._trim()
                 self.widget.see(tk.END)
-                self.last_insert = time.monotonic()
             self.widget.configure(state="disabled")
             self.timer = self.widget.after(120, self.pump)
         except tk.TclError:
             return
 
-    def note(self, text: str):
-        """Écrit une ligne hors file (battement de cœur), en grisé.
-
-        Appelé depuis le thread Tk uniquement, comme pump().
-        """
+    def _trim(self):
+        """Oublie les lignes les plus anciennes au-delà de MAX_LOG_LINES."""
         try:
-            if not self.widget.winfo_exists():
-                return
-            self.widget.configure(state="normal")
-            self.widget.insert(tk.END, text + "\n", "dim")
-            self.widget.see(tk.END)
-            self.widget.configure(state="disabled")
-            self.last_insert = time.monotonic()
-        except tk.TclError:
+            total = int(self.widget.index("end-1c").split(".")[0]) - 1
+            if total > MAX_LOG_LINES:
+                self.widget.delete("1.0", f"{total - MAX_LOG_LINES + 1}.0")
+        except (tk.TclError, ValueError):
             return
 
     def stop(self):
@@ -270,6 +271,9 @@ class App(tk.Tk):
         self.cancelled = False
         self.force_timer = None
         self.tick_timer = None
+        self.tick = 0
+        self.current_file = ""
+        self.paused = False
         self.cpu = os.cpu_count() or 1
         self.saved = resume_settings(load_settings())
         # Rapport du dernier traitement (relu pour le panneau d'échecs) et
@@ -406,6 +410,16 @@ class App(tk.Tk):
                                    font=("TkDefaultFont", 11), padx=16, pady=8,
                                    state="disabled")
         self.retry_btn.pack(side="left")
+        # Cache d'identification : empreintes et pochettes. Le vider force le
+        # prochain passage à réinterroger AcoustID (utile après un mauvais
+        # taggage ou pour reprendre un album corrigé sur MusicBrainz).
+        self.cache_btn = tk.Button(actions, text="VIDER LE CACHE",
+                                   command=self.reset_cache,
+                                   bg=PANEL, fg=TEXT, activebackground=BG,
+                                   activeforeground=TEXT, relief="flat",
+                                   font=("TkDefaultFont", 11), padx=16, pady=8,
+                                   cursor="hand2")
+        self.cache_btn.pack(side="left", padx=(8, 0))
 
         # ------------------------------------------------------------------
         # Progression + annulation
@@ -423,7 +437,19 @@ class App(tk.Tk):
                                     activeforeground=TEXT, relief="flat",
                                     state="disabled", padx=10)
         self.cancel_btn.pack(side="left", padx=(10, 0))
+        # Pause : suspend le moteur ET ses ffmpeg (groupe de processus).
+        self.pause_btn = tk.Button(bar_row, text="PAUSE",
+                                   command=self.toggle_pause,
+                                   bg=PANEL, fg=TEXT, activebackground=BG,
+                                   activeforeground=TEXT, relief="flat",
+                                   state="disabled", padx=10)
+        self.pause_btn.pack(side="left", padx=(10, 0))
 
+        # Fichier en cours + temps écoulé, réécrit chaque seconde : c'est ce
+        # qui prouve que l'appli travaille pendant un long encodage (le
+        # journal, lui, reste propre).
+        self.run_lbl = tk.Label(frm, text="", bg=BG, fg=ACCENT, anchor="w")
+        self.run_lbl.pack(fill="x", padx=12)
         # Dernier fichier terminé : le moteur journalise en fin de fichier (et
         # dans l'ordre des fichiers), donc on n'affiche jamais un faux « en
         # cours ». Le compteur, lui, reste alimenté par « [i/N] ».
@@ -446,13 +472,20 @@ class App(tk.Tk):
         self.log_widget.configure(yscrollcommand=scroll.set)
         self.log_widget.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
+        # Menu du journal : le copier en entier, ou l'enregistrer.
+        self.log_menu = tk.Menu(self, tearoff=0, bg=PANEL, fg=TEXT)
+        self.log_menu.add_command(label="Copier tout le journal",
+                                  command=self.copy_log)
+        self.log_menu.add_command(label="Enregistrer le journal…",
+                                  command=self.save_log)
+        self.log_widget.bind("<Button-3>", self._show_log_menu)
         self.q = queue.Queue()
         self.pumper = ApplyLog(self.log_widget, self.q,
                                on_line=self._on_log_line,
                                on_finished=self._finished)
         self.pumper.timer = self.log_widget.after(120, self.pumper.pump)
-        # Battement : sans lui, un encodage long laisse le journal figé et
-        # l'appli paraît bloquée (voir _tick).
+        # Ligne « en cours » : sans elle, un encodage long ne change rien à
+        # l'écran et l'appli paraît bloquée (voir _tick).
         self.tick_timer = self.after(TICK_MS, self._tick)
 
         # Le dossier de sortie suit la source quel que soit le moyen de la
@@ -537,6 +570,95 @@ class App(tk.Tk):
         except (TypeError, ValueError):
             jobs = default_jobs()
         return max(1, min(self.cpu, jobs))
+
+    def _signal_group(self, sig) -> bool:
+        """Envoie un signal au groupe du moteur (ses ffmpeg inclus)."""
+        if os.name == "nt" or not (self.proc and self.proc.poll() is None):
+            return False
+        try:
+            os.killpg(os.getpgid(self.proc.pid), sig)
+            return True
+        except OSError:
+            return False
+
+    def toggle_pause(self):
+        """Suspend puis reprend le traitement en cours."""
+        if os.name == "nt":
+            self.q.put("— pause non disponible sous Windows —")
+            return
+        if not (self.proc and self.proc.poll() is None):
+            return
+        sig = signal.SIGCONT if self.paused else signal.SIGSTOP
+        if not self._signal_group(sig):
+            self.q.put("— pause impossible (processus déjà terminé ?) —")
+            return
+        self.paused = not self.paused
+        self.pause_btn.configure(text="REPRENDRE" if self.paused else "PAUSE")
+        self.q.put("— traitement en pause —" if self.paused
+                   else "— reprise du traitement —")
+
+    def reset_cache(self):
+        """Remet à zéro le cache d'identification du dossier de sortie.
+
+        Seuls les caches sont supprimés (empreintes/requêtes et pochettes) :
+        ni les originaux ni les copies ne sont touchés.
+        """
+        out = self.out_var.get().strip()
+        if not out or not os.path.isdir(out):
+            self.q.put("— dossier de sortie pas encore créé : cache déjà vide —")
+            return
+        from simplyconvert import COVER_CACHE_NAME, LOOKUP_CACHE_NAME
+        targets = [os.path.join(out, LOOKUP_CACHE_NAME),
+                   os.path.join(out, COVER_CACHE_NAME)]
+        if not messagebox.askyesno(
+                "SimplyConvert",
+                "Supprimer le cache d'identification de ce dossier de sortie "
+                "(empreintes, requêtes AcoustID et pochettes) ?\n\n"
+                "Les morceaux ne sont pas touchés ; le prochain passage "
+                "réinterrogera AcoustID."):
+            return
+        removed = 0
+        for target in targets:
+            try:
+                if os.path.isdir(target):
+                    shutil.rmtree(target)
+                    removed += 1
+                elif os.path.exists(target):
+                    os.remove(target)
+                    removed += 1
+            except OSError as e:
+                self.q.put(f"— cache non supprimé ({e}) —")
+                return
+        self.q.put(f"— cache d'identification vidé ({removed} élément(s)) —"
+                   if removed else "— cache d'identification déjà vide —")
+
+    def _show_log_menu(self, event):
+        try:
+            self.log_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.log_menu.grab_release()
+
+    def copy_log(self):
+        """Copie tout le journal dans le presse-papier."""
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self.log_widget.get("1.0", "end-1c"))
+        except tk.TclError:
+            pass            # fenêtre déjà fermée
+
+    def save_log(self):
+        """Enregistre le journal tel qu'il est affiché."""
+        path = filedialog.asksaveasfilename(
+            title="Enregistrer le journal", defaultextension=".txt",
+            initialfile="simplyconvert-journal.txt",
+            filetypes=[("Texte", "*.txt"), ("Tous les fichiers", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.log_widget.get("1.0", "end-1c"))
+        except OSError as e:
+            messagebox.showwarning("SimplyConvert", f"Journal non écrit : {e}")
 
     def on_close(self):
         running = bool(self.proc and self.proc.poll() is None)
@@ -681,8 +803,13 @@ class App(tk.Tk):
         self.log_widget.configure(state="normal")
         self.log_widget.delete("1.0", tk.END)
         self.log_widget.configure(state="disabled")
+        self.tick = 0
+        self.current_file = ""
+        self.run_lbl.configure(text="")
         self.apply_btn.configure(state="disabled", text="EN COURS…")
         self.cancel_btn.configure(state="normal")
+        self.pause_btn.configure(state="normal", text="PAUSE")
+        self.paused = False
         self.cancelled = False
         self.progress.configure(value=0)
         self.progress_lbl.configure(text="0 / 0")
@@ -691,6 +818,9 @@ class App(tk.Tk):
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
+            # Groupe de processus propre : la pause peut suspendre le moteur
+            # et ses ffmpeg d'un seul signal (POSIX uniquement).
+            start_new_session=(os.name != "nt"),
             creationflags=no_window)
         threading.Thread(target=self.drain, daemon=True).start()
 
@@ -700,6 +830,11 @@ class App(tk.Tk):
             return
         self.cancelled = True
         self.cancel_btn.configure(state="disabled")
+        self.pause_btn.configure(state="disabled", text="PAUSE")
+        if self.paused:
+            # Un processus suspendu ne traite pas SIGTERM : on le réveille.
+            self._signal_group(signal.SIGCONT)
+            self.paused = False
         self.q.put("— annulation demandée, arrêt du fichier en cours… —")
         self.proc.terminate()
 
@@ -710,13 +845,21 @@ class App(tk.Tk):
         self.force_timer = self.after(3000, force)
 
     def _tick(self):
-        """Rafraîchit le journal au moins toutes les 5 s pendant un passage."""
+        """Ligne de progression vivante, au moins une fois par seconde.
+
+        Le journal reste propre (aucune ligne de battement) : c'est le fichier
+        en cours et le temps écoulé qui changent à l'écran.
+        """
         try:
             if self.proc and self.proc.poll() is None:
-                idle = time.monotonic() - self.pumper.last_insert
-                if idle >= HEARTBEAT_SEC:
-                    elapsed = human_duration(time.monotonic() - self.t_start)
-                    self.pumper.note(f"      · en cours depuis {elapsed}")
+                if self.paused:
+                    self.run_lbl.configure(
+                        text=f"⏸ {self.current_file or 'traitement'} · en pause")
+                else:
+                    self.tick += 1
+                    self.run_lbl.configure(text=heartbeat_text(
+                        self.current_file,
+                        time.monotonic() - self.t_start, self.tick))
             self.tick_timer = self.after(TICK_MS, self._tick)
         except tk.TclError:
             return          # fenêtre déjà fermée
@@ -730,6 +873,7 @@ class App(tk.Tk):
         name = last_file_from(line)
         if name:
             self._set_last(name)
+            self.current_file = name
 
     def _set_progress(self, done: int, total: int):
         pct = min(100, int(done * 100 / total)) if total else 0
@@ -763,6 +907,9 @@ class App(tk.Tk):
         try:
             self.apply_btn.configure(state="normal", text="APPLIQUER")
             self.cancel_btn.configure(state="disabled")
+            self.pause_btn.configure(state="disabled", text="PAUSE")
+            self.paused = False
+            self.run_lbl.configure(text="")
             if rc == 0 and not self.cancelled:
                 self.progress.configure(value=100)
             self._show_failures()

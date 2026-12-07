@@ -149,6 +149,9 @@ META_RETRY_MAX_SEC = 6 * 3600.0
 MANIFEST_NAME = ".simplyplay_manifest.json"
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
 LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
+# Pochettes récupérées, une par release-group : une bibliothèque entière ne
+# télécharge plus la même image pour chaque copie et à chaque passage.
+COVER_CACHE_NAME = ".simplyconvert_covers"
 # Rapport de fin (résumé + liste des échecs) : sert au GUI pour proposer de
 # reprendre les seuls fichiers ratés, et à SimplyPlay pour lire un état.
 REPORT_NAME = ".simplyconvert_report.json"
@@ -559,6 +562,27 @@ class LookupCache(RgCache):
             record = self.data.get(self.key(src))
             return record if isinstance(record, dict) else None
 
+    def sweep(self) -> int:
+        """Oublie les entrées dont le fichier a disparu ou a changé de
+        taille/mtime (anciennes clés laissées par des copies retaguées avant
+        la purge, fichiers supprimés depuis)."""
+        with self.lock:
+            stale = []
+            for key in list(self.data):
+                src, _, _ = key.rpartition("::")
+                try:
+                    if not src or not os.path.isfile(src) \
+                            or self.key(src) != key:
+                        stale.append(key)
+                except OSError:
+                    stale.append(key)
+            for key in stale:
+                self.data.pop(key, None)
+                self.dropped.add(key)
+            if stale:
+                self.dirty = True
+            return len(stale)
+
     def put(self, src: str, record: dict, *, drop_key: str = ""):
         with self.lock:
             stored = dict(record)
@@ -575,6 +599,50 @@ class LookupCache(RgCache):
 
 
 META_FIELDS = ("year", "genre")
+
+
+def first_tag_text(value) -> str:
+    """Première valeur texte d'un champ mutagen (str, liste, tuple ou None)."""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    return str(value or "").strip()
+
+
+def source_year_genre(src: str) -> tuple:
+    """Année et genre déjà portés par l'original (aucune requête réseau)."""
+    if not src:
+        return "", ""
+    try:
+        audio = MutagenFile(src, easy=True)
+        tags = audio.tags if audio is not None and audio.tags else {}
+    except (MutagenError, OSError):
+        return "", ""
+    year = first_tag_text(read_field(tags, "date") or read_field(tags, "year"))
+    year = year[:4] if len(year) >= 4 and year[:4].isdigit() else ""
+    genre = first_tag_text(read_field(tags, "genre"))
+    return year, "" if is_placeholder_genre(genre) else genre
+
+
+def tags_up_to_date(tags, desired: dict) -> bool:
+    """Vrai quand chaque champ utile est déjà écrit tel quel dans la copie."""
+    for key, value in desired.items():
+        value = str(value or "").strip()
+        if not value:
+            continue
+        if first_tag_text(read_field(tags, key)) != value:
+            return False
+    return True
+
+
+def cover_matches(path: str, cover: bytes) -> bool:
+    """Vrai si la copie porte déjà exactement cette pochette."""
+    try:
+        pics = OggOpus(path).get("metadata_block_picture") or []
+        if not pics:
+            return False
+        return Picture(base64.b64decode(pics[0])).data == cover
+    except (MutagenError, OSError, ValueError, TypeError):
+        return False
 
 
 def missing_fields(record: dict) -> list:
@@ -923,6 +991,31 @@ def write_fields(audio, fields: dict) -> None:
             audio[key] = value
 
 
+def drop_field(audio, key: str) -> bool:
+    """Retire un champ devenu inutile (genre placeholder) de tout conteneur.
+
+    `write_fields` n'écrit que des valeurs non vides et ne sait donc pas
+    effacer : cette suppression-là est son complément.
+    """
+    tags = audio.tags
+    if tags is None:
+        return False
+    try:
+        if isinstance(tags, ID3):
+            frame = _ID3_FRAME_FOR.get(key)
+            if frame and tags.getall(frame):
+                tags.delall(frame)
+                return True
+            return False
+        for spelling in (key, key.upper(), key.capitalize()):
+            if spelling in tags:
+                del tags[spelling]
+                return True
+    except (KeyError, TypeError, ValueError):
+        return False
+    return False
+
+
 def _id3_key(key: str) -> str:
     """mutagen ID3 frame id → canonical key: `TXXX:BARCODE` → `barcode`,
     `COMM::eng` → `comment`, `TSRC` → `isrc` (then the §3.2 alias table)."""
@@ -1140,6 +1233,16 @@ def cmd_compress(args) -> dict:
                          f"({os.path.basename(same_track[src])}), sauté : {rel_src}")
             return lines, "same_track", None, None
 
+        # --only-newer : passe incrémentale, sans sonde ni ReplayGain. Un simple
+        # stat suffit, ce qui rend une relance instantanée sur 7 000 fichiers
+        # (la conversion normale valide la copie et coûte un ffprobe par piste).
+        if getattr(args, "only_newer", False):
+            for name in (f"{stem}.ogg", f"{stem}.{ext}"):
+                candidate = os.path.join(out_dir, name)
+                if os.path.exists(candidate) \
+                        and os.path.getmtime(candidate) >= os.path.getmtime(src):
+                    return lines, "kept", None, None
+
         # Idempotency: an existing, non-stale output wins.
         existing = manifest.get(rel_src)
         if existing:
@@ -1186,6 +1289,12 @@ def cmd_compress(args) -> dict:
                     suspects.append({"source": rel_src,
                                      "output": os.path.relpath(candidate, out_root),
                                      "reason": problem})
+                break
+            if os.path.getmtime(candidate) < os.path.getmtime(src):
+                # Source modifiée depuis la copie : la copie ne la représente
+                # plus. La sauter rendait toute mise à jour inapplicable.
+                lines.append(f"{tag} copie plus ancienne que la source, "
+                             f"reconvertie : {rel_src}")
                 break
             healthy = candidate
         if healthy:
@@ -1431,7 +1540,13 @@ def _request(url: str, *, data=None, headers=None, timeout=20) -> tuple:
                 wait = float(retry_after) if retry_after else delay
             except (TypeError, ValueError):
                 wait = delay
-        except (urllib.error.URLError, TimeoutError):
+            if wait > RETRY_BUDGET_SEC:
+                # L'hôte demande une pause plus longue que notre budget : mieux
+                # vaut abandonner cette copie que payer quatre attentes inutiles.
+                raise
+        except OSError:
+            # URLError, TimeoutError, RemoteDisconnected, coupure de socket…
+            # tout ce qui n'est pas une réponse HTTP est passager et se réessaie.
             BREAKER.record(host, False)
             if attempt == RETRY_ATTEMPTS:
                 raise
@@ -1550,15 +1665,41 @@ def pick_candidate(root: dict, duration: int):
     return cands[0]
 
 
-def fetch_cover(group_id: str):
-    """Pochette 250 px d'un groupe MusicBrainz (None si elle n'existe pas)."""
+def cover_cache_path(cache_dir: str, group_id: str) -> str:
+    """Fichier de cache d'une pochette (un par release-group)."""
+    return os.path.join(cache_dir, f"{urllib.parse.quote(group_id, safe='')}.jpg")
+
+
+def fetch_cover(group_id: str, cache_dir: str = ""):
+    """Pochette 250 px d'un groupe MusicBrainz (None si elle n'existe pas).
+
+    Avec `cache_dir`, l'image est relue du disque : un album n'est téléchargé
+    qu'une fois, au lieu d'une fois par copie et par exécution.
+    """
     if not group_id:
         return None
+    if cache_dir:
+        cached_path = cover_cache_path(cache_dir, group_id)
+        try:
+            if os.path.getsize(cached_path) > 0:
+                with open(cached_path, "rb") as f:
+                    return f.read()
+        except OSError:
+            pass                    # pas encore en cache
     try:
         body, ctype = _request(
             "https://coverartarchive.org/release-group/"
             f"{urllib.parse.quote(group_id, safe='')}/front-250")
         if ctype.startswith("image/"):
+            if cache_dir and body:
+                try:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    final = cover_cache_path(cache_dir, group_id)
+                    with open(final + ".part", "wb") as f:
+                        f.write(body)
+                    os.replace(final + ".part", final)
+                except OSError:
+                    pass            # cache non écrit : l'image part quand même
             return body
     except OSError:
         pass                 # 404 = pas de pochette : réponse, pas une panne
@@ -1601,6 +1742,7 @@ def fetch_album_info(
     *,
     needs_year: bool = True,
     needs_genre: bool = True,
+    cover_dir: str = "",
 ) -> tuple:
     """Return (album, Android-style year, Android-style genre, cover bytes,
     release-group id).
@@ -1633,7 +1775,18 @@ def fetch_album_info(
         year = extra_year or year
         genre = extra_genre or genre
 
-    return album, year, genre, fetch_cover(group_id), group_id
+    return album, year, genre, fetch_cover(group_id, cover_dir), group_id
+
+
+# Valeurs que les bibliothèques écrivent quand elles ne savent pas : les
+# recopier dans les copies ne sert à rien et masque le vrai manque.
+PLACEHOLDER_GENRES = {"inconnu", "inconnue", "unknown", "non renseigné",
+                      "non renseigne", "n/a", "?", "??", "-"}
+
+
+def is_placeholder_genre(value: str) -> bool:
+    """Vrai pour « Inconnu », « unknown », « ? »… : un genre sans contenu."""
+    return str(value or "").strip().lower() in PLACEHOLDER_GENRES
 
 
 def pick_android_genre(genres: list[dict], tags: list[dict]) -> str:
@@ -1655,7 +1808,7 @@ def pick_android_genre(genres: list[dict], tags: list[dict]) -> str:
 
     curated = best_vote(genres)
     if curated:
-        return curated
+        return "" if is_placeholder_genre(curated) else curated
 
     import re
     decade = re.compile(r"^\d{2,4}'?s?$", re.IGNORECASE)
@@ -1669,7 +1822,8 @@ def pick_android_genre(genres: list[dict], tags: list[dict]) -> str:
         if decade.fullmatch(name) or len(name.split()) > 3:
             continue
         usable.append(entry)
-    return best_vote(usable)
+    chosen = best_vote(usable)
+    return "" if is_placeholder_genre(chosen) else chosen
 
 
 def set_cover(path: str, data: bytes):
@@ -1769,6 +1923,18 @@ def cmd_identify(args, compress_result=None):
             return
         log("(manifeste absent ou vide — identification de toutes les copies "
             "Ogg/Opus trouvées dans le dossier de sortie)")
+
+    # Pochettes : cache disque partagé par tout le dossier de sortie.
+    cover_dir = os.path.join(out_root, COVER_CACHE_NAME)
+    # Original ↔ copie (manifeste) : les tags de la source évitent une requête
+    # MusicBrainz pour l'année et le genre.
+    src_root = os.path.abspath(getattr(args, "source", "") or "")
+    sources = ({os.path.abspath(os.path.join(out_root, out_rel)):
+                os.path.join(src_root, rel_src)
+                for rel_src, out_rel in manifest.items()
+                if isinstance(out_rel, str)}
+               if src_root and manifest else {})
+
     # Offline short-circuit (mirror of Track.needsIdentification): a copy
     # Reprise ciblée : ne retraiter que les copies en échec du rapport
     # précédent (le GUI réutilise son rapport pour le bouton « réessayer »).
@@ -1797,6 +1963,10 @@ def cmd_identify(args, compress_result=None):
 
     fpcalc = find_fpcalc()
     lookup_cache = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
+    swept = lookup_cache.sweep()
+    if swept:
+        log(f"({swept} entrée(s) de cache orpheline(s) oubliée(s))")
+    lookup_cache.save()
     t_start = time.monotonic()
     log(f"\nIdentification de {len(pending)} copie(s) compressée(s)…")
 
@@ -1839,7 +2009,7 @@ def cmd_identify(args, compress_result=None):
                     log("      (année et genre complétés depuis MusicBrainz)")
                 cached = mark_meta_retry(cached)
             entry = cached
-            cover = fetch_cover(group_id)
+            cover = fetch_cover(group_id, cover_dir)
             log("      (cache : empreinte et requêtes évitées)")
         else:
             try:
@@ -1876,9 +2046,18 @@ def cmd_identify(args, compress_result=None):
             needs_year = not bool(read_field(current_tags, "date")
                                   or read_field(current_tags, "year"))
             needs_genre = not bool(read_field(current_tags, "genre"))
+            # L'original porte souvent l'année et le genre : on les reprend
+            # avant de demander quoi que ce soit à MusicBrainz.
+            src_year, src_genre = source_year_genre(
+                sources.get(os.path.abspath(path), ""))
+            needs_year = needs_year and not src_year
+            needs_genre = needs_genre and not src_genre
             album, year, genre, cover, group_id = fetch_album_info(
                 rec, needs_year=needs_year, needs_genre=needs_genre,
+                cover_dir=cover_dir,
             )
+            year = year or src_year
+            genre = genre or src_genre
             entry = {"title": title, "artist": artist, "album": album,
                      "year": year, "genre": genre, "score": round(score, 4),
                      "delta": delta, "group_id": group_id}
@@ -1892,13 +2071,29 @@ def cmd_identify(args, compress_result=None):
                 + (f" — {genre}" if genre else ""))
             ok += 1
             continue
+        desired = {"title": title, "artist": artist, "album": album,
+                   "date": year, "genre": genre}
         try:
             audio = MutagenFile(path, easy=True)
             if audio is None:
                 raise MutagenError("format non géré")
-            write_fields(audio, {"title": title, "artist": artist,
-                                 "album": album, "date": year, "genre": genre})
-            audio.save()
+            changed = False
+            if not tags_up_to_date(audio.tags, desired):
+                write_fields(audio, desired)
+                changed = True
+            # Un genre placeholder (« Inconnu ») n'est ni recopié ni conservé :
+            # s'il n'y a rien de mieux à écrire, la balise est retirée.
+            if not desired["genre"] and is_placeholder_genre(
+                    first_tag_text(read_field(audio.tags, "genre"))):
+                if drop_field(audio, "genre"):
+                    log("      (genre placeholder retiré)")
+                    changed = True
+            if changed:
+                audio.save()
+            else:
+                # Rien à écrire : ne pas toucher au fichier, sinon sa clé de
+                # cache (taille/mtime) change à chaque passage pour rien.
+                log("      (tags déjà à jour, rien réécrit)")
         except (MutagenError, OSError, TypeError, AttributeError) as e:
             # TypeError and AttributeError are NOT MutagenError, but they are
             # how mutagen reports a container/tag combination it cannot
@@ -1915,7 +2110,7 @@ def cmd_identify(args, compress_result=None):
         # Android updates embedded artwork only for Opus, whose custom writer
         # is Android-safe. Its jaudiotagger path intentionally writes text only
         # for MP3/FLAC/Vorbis; mirror that here rather than altering their art.
-        if cover and isinstance(audio, OggOpus):
+        if cover and isinstance(audio, OggOpus) and not cover_matches(path, cover):
             try:
                 set_cover(path, cover)
             except (MutagenError, OSError) as e:
@@ -1977,6 +2172,8 @@ def main():
                    help="exécuter à pleine vitesse (pas de priorité basse)")
     p.add_argument("--jobs", type=int, default=default_jobs(), metavar="N",
                    help="fichiers encodés en parallèle (défaut : cœurs - 1)")
+    p.add_argument("--only-newer", dest="only_newer", action="store_true",
+                   help="ne traiter que les sources plus récentes que leur copie")
     p.add_argument("--dry-run", action="store_true")
 
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
@@ -1992,6 +2189,8 @@ def main():
                    help="exécuter à pleine vitesse (pas de priorité basse)")
     p.add_argument("--jobs", type=int, default=default_jobs(), metavar="N",
                    help="fichiers encodés en parallèle (défaut : cœurs - 1)")
+    p.add_argument("--only-newer", dest="only_newer", action="store_true",
+                   help="ne traiter que les sources plus récentes que leur copie")
     p.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()
