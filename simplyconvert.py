@@ -1821,7 +1821,8 @@ def cmd_identify(args, compress_result=None):
                 cached["year"], cached["genre"] = year, genre
                 if not missing_fields(cached):
                     log("      (année et genre complétés depuis MusicBrainz)")
-                lookup_cache.put(path, mark_meta_retry(cached))
+                cached = mark_meta_retry(cached)
+            entry = cached
             cover = fetch_cover(group_id)
             log("      (cache : empreinte et requêtes évitées)")
         else:
@@ -1868,8 +1869,8 @@ def cmd_identify(args, compress_result=None):
             # Statut par champ : un 503 laisse « pending » à reprendre plus
             # tard sans refaire empreinte ni requête AcoustID.
             entry["pending"] = missing_fields(entry)
-            lookup_cache.put(path, entry)
         if args.dry_run:
+            lookup_cache.put(path, entry)
             log(f"      (dry-run) « {title} » — {artist}"
                 + (f" — {album} ({year})" if album else "")
                 + (f" — {genre}" if genre else ""))
@@ -1903,6 +1904,11 @@ def cmd_identify(args, compress_result=None):
                 set_cover(path, cover)
             except (MutagenError, OSError) as e:
                 log(f"      pochette non écrite : {e}")
+        # Écrit APRÈS le taggage : la clé du cache est (chemin, taille, mtime),
+        # que audio.save() et set_cover viennent de changer. Sinon l'entrée est
+        # caduque au run suivant et les champs manquants repartent pour une
+        # empreinte et une requête AcoustID au lieu d'une simple reprise.
+        lookup_cache.put(path, entry)
         log(f"      « {title} » — {artist}" + (f" — {album} ({year})" if album else "")
             + (f" — {genre}" if genre else "")
             + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
