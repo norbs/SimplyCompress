@@ -624,3 +624,23 @@ def test_retagging_replaces_the_cache_key(tmp_path):
     cache.put(str(src), {"title": "T", "year": "1985"}, drop_key=old_key)
     assert len(cache.data) == 1                # pas de doublon de clé
     assert cache.get(str(src))["year"] == "1985"
+
+
+def test_dropped_cache_key_is_not_resurrected_by_the_save_merge(tmp_path):
+    """save() fusionne le disque : la clé purgée ne doit pas revenir."""
+    path = str(tmp_path / "cache.json")
+    src = tmp_path / "copie.ogg"
+    src.write_bytes(b"x")
+    cache = sc.LookupCache(path)
+    cache.put(str(src), {"title": "T"})
+    cache.save()                               # l'ancienne clé est sur le disque
+    old_key = cache.key(str(src))
+
+    src.write_bytes(b"xx")                     # retaggage
+    cache.put(str(src), {"title": "T", "year": "1985"}, drop_key=old_key)
+    cache.save()
+
+    reloaded = sc.LookupCache(path)
+    assert old_key not in reloaded.data
+    assert len(reloaded.data) == 1
+    assert reloaded.get(str(src))["year"] == "1985"

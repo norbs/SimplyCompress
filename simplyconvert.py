@@ -455,6 +455,7 @@ class RgCache:
         self.data: dict = {}
         self.error = ""
         self.dirty = False
+        self.dropped: set = set()     # clés retirées (ne pas ressusciter)
         # Plusieurs encodages en parallèle lisent et écrivent le cache.
         self.lock = threading.Lock()
         self._load()
@@ -524,6 +525,10 @@ class RgCache:
                 merged = dict(disk_entries)
                 merged.update(entries)
                 entries = merged
+            # Une entrée retirée en mémoire ne doit pas revenir du disque par
+            # la fusion (retaggage : l'ancienne clé taille/mtime est morte).
+            for stale in self.dropped:
+                entries.pop(stale, None)
             entries = self._prune(entries)
             tmp = self.path + ".tmp"
             try:
@@ -535,6 +540,7 @@ class RgCache:
                 return
             self.data = entries
             self.dirty = False
+            self.dropped.clear()
 
 
 class LookupCache(RgCache):
@@ -564,6 +570,7 @@ class LookupCache(RgCache):
             # pourrirait dans le cache que jusqu'à la purge des 30 jours).
             if drop_key and drop_key != key:
                 self.data.pop(drop_key, None)
+                self.dropped.add(drop_key)
             self.dirty = True
 
 
