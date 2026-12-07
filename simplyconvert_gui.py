@@ -20,6 +20,12 @@ from tkinter import filedialog, messagebox, ttk
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "simplyconvert.py")
 
+# Dossiers pré-remplis au démarrage : la bibliothèque et son arbre de sortie
+# Ogg, à côté d'elle ("Musique" -> "Musique_ogg", le suffixe déjà utilisé par
+# le bouton Parcourir). expanduser garde le même chemin sur macOS/Windows.
+DEFAULT_SRC = os.path.expanduser("~/Musique")
+DEFAULT_OUT = os.path.expanduser("~/Musique_ogg")
+
 BG = "#0D1220"        # SimplyPlay navy
 PANEL = "#151D33"
 TEXT = "#E8EEFA"
@@ -80,7 +86,7 @@ class App(tk.Tk):
             return r
 
         row(opts, 0, "Dossier source")
-        self.src_var = tk.StringVar()
+        self.src_var = tk.StringVar(value=DEFAULT_SRC)
         tk.Entry(opts, textvariable=self.src_var, bg=BG, fg=TEXT,
                  insertbackground=TEXT, relief="flat",
                  highlightthickness=1, highlightbackground=DIM) \
@@ -91,7 +97,7 @@ class App(tk.Tk):
             .grid(row=0, column=2)
 
         row(opts, 1, "Dossier de sortie")
-        self.out_var = tk.StringVar()
+        self.out_var = tk.StringVar(value=DEFAULT_OUT)
         tk.Entry(opts, textvariable=self.out_var, bg=BG, fg=TEXT,
                  insertbackground=TEXT, relief="flat",
                  highlightthickness=1, highlightbackground=DIM) \
@@ -122,7 +128,9 @@ class App(tk.Tk):
                        selectcolor=BG, relief="flat", highlightthickness=0) \
             .grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        self.fast_var = tk.BooleanVar(value=False)
+        # Vitesse maximale cochée par défaut : le moteur encode sans priorité
+        # basse (pas d'os.nice), donc à pleine vitesse dès le lancement.
+        self.fast_var = tk.BooleanVar(value=True)
         tk.Checkbutton(opts, text="Vitesse maximale (sans priorité basse — la "
                        "machine peut ralentir pendant la conversion)",
                        variable=self.fast_var, bg=PANEL, fg=TEXT,
