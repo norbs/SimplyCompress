@@ -1346,3 +1346,75 @@ def test_artist_comes_from_the_original_when_the_copy_has_no_tag(tmp_path,
     text = capsys.readouterr().out
     assert called == []                       # ni empreinte ni requête
     assert "1 copie(s) de « Pierre Desproges » ignorée(s)" in text
+
+
+# ---------------------------------------------------------------------------
+# Réponse tronquée : IncompleteRead est passager, jamais fatal
+# ---------------------------------------------------------------------------
+
+class _TruncatedHandler(BaseHTTPRequestHandler):
+    """Annonce un corps plus gros qu'il n'en envoie (réponse coupée)."""
+
+    truncate_times = 0
+    calls = 0
+
+    def do_GET(self):                # noqa: N802 - nom imposé par le module
+        cls = type(self)
+        cls.calls += 1
+        if cls.calls <= cls.truncate_times:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "300000")
+            self.end_headers()
+            self.wfile.write(b'{"ok": ')
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        body = json.dumps({"ok": True}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def truncated_server():
+    import simplyconvert  # noqa: F401 - garde le module chargé pour le handler
+    started = []
+
+    def start(truncate_times=1):
+        handler = type("Handler", (_TruncatedHandler,),
+                       {"truncate_times": truncate_times, "calls": 0})
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        started.append(srv)
+        return srv, handler
+
+    yield start
+    for srv in started:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_truncated_response_is_retried(truncated_server, fast_retries):
+    srv, handler = truncated_server(truncate_times=1)
+    url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc"
+    assert sc.http_get_json(url) == {"ok": True}
+    assert handler.calls == 2                 # coupé, puis complet
+    assert sc.NET.retries == 1
+    assert sc.BREAKER.opened == {}            # l'hôte reste utilisable
+
+
+def test_truncated_response_ends_as_an_oserror(truncated_server, fast_retries):
+    srv, handler = truncated_server(truncate_times=10 ** 6)
+    url = f"http://127.0.0.1:{srv.server_port}/ws/2/release-group/abc"
+    # CircuitOpen hérite d'OSError : acoustid_lookup et fetch_group_extras
+    # l'attrapent, donc une copie ratée ne tue plus le passage.
+    with pytest.raises(OSError) as err:
+        sc.http_get_json(url)
+    assert "tronquée" in str(err.value)
+    assert handler.calls == sc.RETRY_ATTEMPTS

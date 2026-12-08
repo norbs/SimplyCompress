@@ -43,6 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import http.client
 import unicodedata
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -1878,11 +1879,18 @@ def _request(url: str, *, data=None, headers=None, timeout=20) -> tuple:
                 # L'hôte demande une pause plus longue que notre budget : mieux
                 # vaut abandonner cette copie que payer quatre attentes inutiles.
                 raise
-        except OSError:
+        except (OSError, http.client.HTTPException) as e:
             # URLError, TimeoutError, RemoteDisconnected, coupure de socket…
-            # tout ce qui n'est pas une réponse HTTP est passager et se réessaie.
+            # tout ce qui n'est pas une réponse HTTP complète est passager et
+            # se réessaie. `HTTPException` n'est **pas** un OSError : une
+            # réponse tronquée (`IncompleteRead` : Content-Length annoncé plus
+            # grand que le corps reçu, courant derrière un proxy) traversait
+            # tout le passage et tuait l'exécution.
             BREAKER.record(host, False)
             if attempt == RETRY_ATTEMPTS:
+                if isinstance(e, http.client.HTTPException):
+                    raise CircuitOpen(
+                        f"{host} : réponse tronquée ({e})") from e
                 raise
             wait = delay
         NET.retries += 1                                    # un essai de plus

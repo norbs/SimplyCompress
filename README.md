@@ -153,7 +153,11 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   couche : 429/5xx et pannes réseau sont retentés (4 essais, backoff 1/2/4 s
   avec jitter), `Retry-After` est respecté, et une pause demandée au-delà de
   15 s fait abandonner la copie au lieu d'attendre. Les réponses définitives
-  (404 « pas de pochette », 400) ne sont jamais réessayées.
+  (404 « pas de pochette », 400) ne sont jamais réessayées. Une **réponse
+  tronquée** (`IncompleteRead` : corps plus court que le `Content-Length`
+  annoncé, courant derrière un proxy) est traitée comme une panne passagère et
+  réessayée ; si les quatre essais échouent, la copie est comptée en échec et
+  le passage continue au lieu de s'arrêter sur une trace.
 - Un disjoncteur par hôte coupe MusicBrainz 5 minutes après un cycle de
   reprise entièrement raté : la bibliothèque ne paie pas un backoff par
   morceau et l'identification AcoustID continue. À l'expiration, une seule
