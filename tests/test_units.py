@@ -1418,3 +1418,40 @@ def test_truncated_response_ends_as_an_oserror(truncated_server, fast_retries):
         sc.http_get_json(url)
     assert "tronquée" in str(err.value)
     assert handler.calls == sc.RETRY_ATTEMPTS
+
+
+# ---------------------------------------------------------------------------
+# Garde-fou par copie : une exception inattendue n'arrête plus le passage
+# ---------------------------------------------------------------------------
+
+def test_unexpected_exception_counts_one_failure(tmp_path, monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(3):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+
+    calls = []
+    _stub_identification(monkeypatch, calls)
+    lookups = {"n": 0}
+
+    def lookup(fp, dur):
+        lookups["n"] += 1
+        if lookups["n"] == 1:          # première copie seulement
+            raise ValueError("donnée inattendue")
+        return {"status": "ok", "results": [{"score": 0.9, "recordings": [
+            {"title": "Titre", "artists": [{"name": "Artiste"}],
+             "duration": 1}]}]}
+
+    monkeypatch.setattr(sc, "acoustid_lookup", lookup)
+    data = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+
+    # La copie fautive compte un échec, les deux autres sont taguées et le
+    # rapport est écrit : rien n'a interrompu le passage.
+    assert lookups["n"] == 3
+    assert data["summary"]["failed"] == 1
+    assert data["summary"]["tagged"] == 2
+    assert "ValueError" in data["failures"][0]["reason"]
+    assert data["failures"][0]["stage"] == "identify"

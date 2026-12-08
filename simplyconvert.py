@@ -2437,160 +2437,174 @@ def cmd_identify(args, compress_result=None):
         name = os.path.relpath(path, out_root)
         log(f"  [{i}/{len(pending)}] {name}")
         t0 = time.monotonic()
-        cached = cached_entries[path]
-        # Clé d'avant taggage : audio.save() change taille et mtime, donc
-        # l'entrée écrite ensuite porte une autre clé (voir drop_key plus bas).
-        cache_key = lookup_cache.key(path)
-        if cached is not None:
-            # Déjà identifié lors d'une exécution précédente : ni empreinte ni
-            # requête AcoustID/MusicBrainz (la pochette, elle, n'est pas mise
-            # en cache — trop lourde en JSON — et se retélécharge au besoin).
-            cached_hits += 1
-            score = float(cached.get("score") or 0.0)
-            delta = cached.get("delta") or 0
-            artist = cached.get("artist") or ""
-            title = cached.get("title") or ""
-            album = cached.get("album") or ""
-            year = cached.get("year") or ""
-            genre = cached.get("genre") or ""
-            group_id = cached.get("group_id") or ""
-            missing = missing_fields(cached)
-            if group_id and missing and (force_retry or meta_retry_due(cached)):
-                # Seuls les champs manquants sont redemandés : ni empreinte ni
-                # requête AcoustID, et rien à tenter si l'hôte est coupé.
-                extra_year, extra_genre = fetch_group_extras(
-                    group_id, needs_year="year" in missing,
-                    needs_genre="genre" in missing)
-                year = year or extra_year
-                genre = genre or extra_genre
-                cached["year"], cached["genre"] = year, genre
-                if not missing_fields(cached):
-                    log("      (année et genre complétés depuis MusicBrainz)")
-                cached = mark_meta_retry(cached)
-            entry = cached
-            cover = (None if has_embedded_cover(path)
-                     else fetch_cover(group_id, cover_dir))
-            log("      (cache : empreinte et requêtes évitées)")
-        else:
-            computed_path, values, error = next(computed)
-            if computed_path != path:      # ne doit jamais arriver
-                values, error = None, RuntimeError("pipeline désynchronisé")
-            if error is not None:
-                log(f"      empreinte impossible : {error}")
-                failed += 1
-                failures.append({"source": None, "output": name,
-                                 "stage": "identify",
-                                 "reason": f"empreinte impossible : {error}"})
-                continue
-            dur, fp = values
-            root = acoustid_lookup(fp, dur)
-            if root.get("status") != "ok":
-                failed += 1
-                failures.append({"source": None, "output": name,
-                                 "stage": "identify",
-                                 "reason": "AcoustID sans réponse "
-                                           f"({root.get('status') or 'vide'})"})
-                continue
-            best = pick_candidate(root, dur)
-            if not best:
-                log("      aucune correspondance")
-                no_match += 1
-                continue
-            score, delta, artist, title, rec = best
-            # Android only requests MusicBrainz year/genre data when those
-            # fields are missing on the source. Keep existing values when
-            # absent online.
-            try:
-                current_audio = MutagenFile(path, easy=True)
-                current_tags = current_audio.tags or {} if current_audio is not None else {}
-            except (MutagenError, OSError):
-                current_tags = {}
-            needs_year = not bool(read_field(current_tags, "date")
-                                  or read_field(current_tags, "year"))
-            needs_genre = not bool(read_field(current_tags, "genre"))
-            # L'original porte souvent l'année et le genre : on les reprend
-            # avant de demander quoi que ce soit à MusicBrainz.
-            src_year, src_genre = source_year_genre(
-                sources.get(os.path.abspath(path), ""))
-            needs_year = needs_year and not src_year
-            needs_genre = needs_genre and not src_genre
-            album, year, genre, cover, group_id = fetch_album_info(
-                rec, needs_year=needs_year, needs_genre=needs_genre,
-                cover_dir=cover_dir,
-                # Une pochette déjà embarquée évite un téléchargement.
-                need_cover=not has_embedded_cover(path),
-            )
-            year = year or src_year
-            genre = genre or src_genre
-            entry = {"title": title, "artist": artist, "album": album,
-                     "year": year, "genre": genre, "score": round(score, 4),
-                     "delta": delta, "group_id": group_id}
-            # Statut par champ : un 503 laisse « pending » à reprendre plus
-            # tard sans refaire empreinte ni requête AcoustID.
-            entry["pending"] = missing_fields(entry)
-        if args.dry_run:
-            lookup_cache.put(path, entry)
-            log(f"      (dry-run) « {title} » — {artist}"
-                + (f" — {album} ({year})" if album else "")
-                + (f" — {genre}" if genre else ""))
-            ok += 1
-            continue
-        desired = {"title": title, "artist": artist, "album": album,
-                   "date": year, "genre": genre}
         try:
-            audio = MutagenFile(path, easy=True)
-            if audio is None:
-                raise MutagenError("format non géré")
-            changed = False
-            if not tags_up_to_date(audio.tags, desired):
-                write_fields(audio, desired)
-                changed = True
-            # Un genre placeholder (« Inconnu ») n'est ni recopié ni conservé :
-            # s'il n'y a rien de mieux à écrire, la balise est retirée.
-            if not desired["genre"] and is_placeholder_genre(
-                    first_tag_text(read_field(audio.tags, "genre"))):
-                if drop_field(audio, "genre"):
-                    log("      (genre placeholder retiré)")
-                    changed = True
-            if changed:
-                audio.save()
+            cached = cached_entries[path]
+            # Clé d'avant taggage : audio.save() change taille et mtime, donc
+            # l'entrée écrite ensuite porte une autre clé (voir drop_key plus bas).
+            cache_key = lookup_cache.key(path)
+            if cached is not None:
+                # Déjà identifié lors d'une exécution précédente : ni empreinte ni
+                # requête AcoustID/MusicBrainz (la pochette, elle, n'est pas mise
+                # en cache — trop lourde en JSON — et se retélécharge au besoin).
+                cached_hits += 1
+                score = float(cached.get("score") or 0.0)
+                delta = cached.get("delta") or 0
+                artist = cached.get("artist") or ""
+                title = cached.get("title") or ""
+                album = cached.get("album") or ""
+                year = cached.get("year") or ""
+                genre = cached.get("genre") or ""
+                group_id = cached.get("group_id") or ""
+                missing = missing_fields(cached)
+                if group_id and missing and (force_retry or meta_retry_due(cached)):
+                    # Seuls les champs manquants sont redemandés : ni empreinte ni
+                    # requête AcoustID, et rien à tenter si l'hôte est coupé.
+                    extra_year, extra_genre = fetch_group_extras(
+                        group_id, needs_year="year" in missing,
+                        needs_genre="genre" in missing)
+                    year = year or extra_year
+                    genre = genre or extra_genre
+                    cached["year"], cached["genre"] = year, genre
+                    if not missing_fields(cached):
+                        log("      (année et genre complétés depuis MusicBrainz)")
+                    cached = mark_meta_retry(cached)
+                entry = cached
+                cover = (None if has_embedded_cover(path)
+                         else fetch_cover(group_id, cover_dir))
+                log("      (cache : empreinte et requêtes évitées)")
             else:
-                # Rien à écrire : ne pas toucher au fichier, sinon sa clé de
-                # cache (taille/mtime) change à chaque passage pour rien.
-                log("      (tags déjà à jour, rien réécrit)")
-        except (MutagenError, OSError, TypeError, AttributeError) as e:
-            # TypeError and AttributeError are NOT MutagenError, but they are
-            # how mutagen reports a container/tag combination it cannot
-            # express: the raw TypeError("'Torn' not a Frame instance") on a
-            # frame-based container, an AttributeError on one without
-            # add_tags. Such a raw exception used to abort the whole run 257
-            # files in; now the copy is just counted as one failure.
-            log(f"      balises impossibles : {e}")
+                computed_path, values, error = next(computed)
+                if computed_path != path:      # ne doit jamais arriver
+                    values, error = None, RuntimeError("pipeline désynchronisé")
+                if error is not None:
+                    log(f"      empreinte impossible : {error}")
+                    failed += 1
+                    failures.append({"source": None, "output": name,
+                                     "stage": "identify",
+                                     "reason": f"empreinte impossible : {error}"})
+                    continue
+                dur, fp = values
+                root = acoustid_lookup(fp, dur)
+                if root.get("status") != "ok":
+                    failed += 1
+                    failures.append({"source": None, "output": name,
+                                     "stage": "identify",
+                                     "reason": "AcoustID sans réponse "
+                                               f"({root.get('status') or 'vide'})"})
+                    continue
+                best = pick_candidate(root, dur)
+                if not best:
+                    log("      aucune correspondance")
+                    no_match += 1
+                    continue
+                score, delta, artist, title, rec = best
+                # Android only requests MusicBrainz year/genre data when those
+                # fields are missing on the source. Keep existing values when
+                # absent online.
+                try:
+                    current_audio = MutagenFile(path, easy=True)
+                    current_tags = current_audio.tags or {} if current_audio is not None else {}
+                except (MutagenError, OSError):
+                    current_tags = {}
+                needs_year = not bool(read_field(current_tags, "date")
+                                      or read_field(current_tags, "year"))
+                needs_genre = not bool(read_field(current_tags, "genre"))
+                # L'original porte souvent l'année et le genre : on les reprend
+                # avant de demander quoi que ce soit à MusicBrainz.
+                src_year, src_genre = source_year_genre(
+                    sources.get(os.path.abspath(path), ""))
+                needs_year = needs_year and not src_year
+                needs_genre = needs_genre and not src_genre
+                album, year, genre, cover, group_id = fetch_album_info(
+                    rec, needs_year=needs_year, needs_genre=needs_genre,
+                    cover_dir=cover_dir,
+                    # Une pochette déjà embarquée évite un téléchargement.
+                    need_cover=not has_embedded_cover(path),
+                )
+                year = year or src_year
+                genre = genre or src_genre
+                entry = {"title": title, "artist": artist, "album": album,
+                         "year": year, "genre": genre, "score": round(score, 4),
+                         "delta": delta, "group_id": group_id}
+                # Statut par champ : un 503 laisse « pending » à reprendre plus
+                # tard sans refaire empreinte ni requête AcoustID.
+                entry["pending"] = missing_fields(entry)
+            if args.dry_run:
+                lookup_cache.put(path, entry)
+                log(f"      (dry-run) « {title} » — {artist}"
+                    + (f" — {album} ({year})" if album else "")
+                    + (f" — {genre}" if genre else ""))
+                ok += 1
+                continue
+            desired = {"title": title, "artist": artist, "album": album,
+                       "date": year, "genre": genre}
+            try:
+                audio = MutagenFile(path, easy=True)
+                if audio is None:
+                    raise MutagenError("format non géré")
+                changed = False
+                if not tags_up_to_date(audio.tags, desired):
+                    write_fields(audio, desired)
+                    changed = True
+                # Un genre placeholder (« Inconnu ») n'est ni recopié ni conservé :
+                # s'il n'y a rien de mieux à écrire, la balise est retirée.
+                if not desired["genre"] and is_placeholder_genre(
+                        first_tag_text(read_field(audio.tags, "genre"))):
+                    if drop_field(audio, "genre"):
+                        log("      (genre placeholder retiré)")
+                        changed = True
+                if changed:
+                    audio.save()
+                else:
+                    # Rien à écrire : ne pas toucher au fichier, sinon sa clé de
+                    # cache (taille/mtime) change à chaque passage pour rien.
+                    log("      (tags déjà à jour, rien réécrit)")
+            except (MutagenError, OSError, TypeError, AttributeError) as e:
+                # TypeError and AttributeError are NOT MutagenError, but they are
+                # how mutagen reports a container/tag combination it cannot
+                # express: the raw TypeError("'Torn' not a Frame instance") on a
+                # frame-based container, an AttributeError on one without
+                # add_tags. Such a raw exception used to abort the whole run 257
+                # files in; now the copy is just counted as one failure.
+                log(f"      balises impossibles : {e}")
+                failed += 1
+                failures.append({"source": None, "output": name,
+                                 "stage": "identify",
+                                 "reason": f"balises impossibles : {e}"})
+                continue
+            # Android updates embedded artwork only for Opus, whose custom writer
+            # is Android-safe. Its jaudiotagger path intentionally writes text only
+            # for MP3/FLAC/Vorbis; mirror that here rather than altering their art.
+            if cover and isinstance(audio, OggOpus) and not cover_matches(path, cover):
+                try:
+                    set_cover(path, cover)
+                except (MutagenError, OSError) as e:
+                    log(f"      pochette non écrite : {e}")
+            # Écrit APRÈS le taggage : la clé du cache est (chemin, taille, mtime),
+            # que audio.save() et set_cover viennent de changer. Sinon l'entrée est
+            # caduque au run suivant et les champs manquants repartent pour une
+            # empreinte et une requête AcoustID au lieu d'une simple reprise.
+            lookup_cache.put(path, entry, drop_key=cache_key)
+            pending_item = meta_pending_entry(name, entry)
+            if pending_item:
+                meta_pending.append(pending_item)
+            log(f"      « {title} » — {artist}" + (f" — {album} ({year})" if album else "")
+                + (f" — {genre}" if genre else "")
+                + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
+            ok += 1
+        except Exception as e:      # garde-fou par copie
+            # Une exception inattendue (mutagen qui lève autre chose, un
+            # format exotique, une réponse réseau inattendue…) ne doit
+            # jamais arrêter le passage : la copie compte un échec et les
+            # suivantes sont traitées. KeyboardInterrupt et SystemExit,
+            # eux, ne sont pas des Exception et remontent normalement.
+            log(f"      échec inattendu : {type(e).__name__} : {e}")
             failed += 1
             failures.append({"source": None, "output": name,
                              "stage": "identify",
-                             "reason": f"balises impossibles : {e}"})
+                             "reason": f"erreur inattendue : "
+                                       f"{type(e).__name__} : {e}"})
             continue
-        # Android updates embedded artwork only for Opus, whose custom writer
-        # is Android-safe. Its jaudiotagger path intentionally writes text only
-        # for MP3/FLAC/Vorbis; mirror that here rather than altering their art.
-        if cover and isinstance(audio, OggOpus) and not cover_matches(path, cover):
-            try:
-                set_cover(path, cover)
-            except (MutagenError, OSError) as e:
-                log(f"      pochette non écrite : {e}")
-        # Écrit APRÈS le taggage : la clé du cache est (chemin, taille, mtime),
-        # que audio.save() et set_cover viennent de changer. Sinon l'entrée est
-        # caduque au run suivant et les champs manquants repartent pour une
-        # empreinte et une requête AcoustID au lieu d'une simple reprise.
-        lookup_cache.put(path, entry, drop_key=cache_key)
-        pending_item = meta_pending_entry(name, entry)
-        if pending_item:
-            meta_pending.append(pending_item)
-        log(f"      « {title} » — {artist}" + (f" — {album} ({year})" if album else "")
-            + (f" — {genre}" if genre else "")
-            + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
-        ok += 1
     lookup_cache.save()
     summary = (f"\nIdentification : {ok} tagués, {no_match} sans correspondance, "
                f"{failed} échecs")
