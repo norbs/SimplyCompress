@@ -1492,3 +1492,59 @@ def test_unexpected_exception_counts_one_failure(tmp_path, monkeypatch):
     assert data["summary"]["tagged"] == 2
     assert "ValueError" in data["failures"][0]["reason"]
     assert data["failures"][0]["stage"] == "identify"
+
+
+# ---------------------------------------------------------------------------
+# Annexes (scans, livrets) : recopiées seulement si elles ont changé
+# ---------------------------------------------------------------------------
+
+def test_annexe_files_are_recopied_only_when_stale(tmp_path, monkeypatch,
+                                                   capsys):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    cover = src / "cover.jpg"
+    cover.write_bytes(b"x" * 4000)
+    (src / "notes.txt").write_text("livret", encoding="utf-8")
+    report = tmp_path / "rapport.json"
+
+    _run_compress(src, out, report, monkeypatch)
+    assert (out / "cover.jpg").read_bytes() == b"x" * 4000
+    assert (out / "notes.txt").read_text(encoding="utf-8") == "livret"
+    text = capsys.readouterr().out
+    # La phase est annoncée et ses fichiers partagent le compteur de progression
+    # de l'encodage : elle ne ressemble plus à un gel muet.
+    assert "1 fichier(s) audio à traiter" in text
+    assert "2 fichier(s) annexe(s)" in text
+    assert "[1/3] conversion" in text
+    assert "[2/3] annexe : cover.jpg" in text
+    assert "[3/3] annexe : notes.txt" in text
+
+    stamp = (out / "cover.jpg").stat().st_mtime_ns
+    _run_compress(src, out, report, monkeypatch)
+    assert (out / "cover.jpg").stat().st_mtime_ns == stamp      # rien réécrit
+    text = capsys.readouterr().out
+    assert "2 annexe(s) déjà à jour" in text
+    assert "annexe : cover.jpg" not in text
+
+    cover.write_bytes(b"y" * 8000)                # source modifiée
+    _run_compress(src, out, report, monkeypatch)
+    text = capsys.readouterr().out
+    assert (out / "cover.jpg").read_bytes() == b"y" * 8000
+    assert "1 recopié(s), 1 déjà à jour" in text
+
+
+def test_annexe_is_current_rules(tmp_path):
+    src = tmp_path / "scan.jpg"
+    src.write_bytes(b"abc")
+    dst = tmp_path / "copie.jpg"
+    assert sc.annexe_is_current(str(src), str(dst)) is False   # absente
+    dst.write_bytes(b"abc")
+    assert sc.annexe_is_current(str(src), str(dst)) is True
+    dst.write_bytes(b"abcd")                                   # taille
+    assert sc.annexe_is_current(str(src), str(dst)) is False
+    dst.write_bytes(b"abc")
+    os.utime(dst, (0, 0))                                      # plus ancienne
+    assert sc.annexe_is_current(str(src), str(dst)) is False

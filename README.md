@@ -149,6 +149,13 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   affublait de fausses balises. L'artiste est lu sur la copie et, si elle n'a
   aucune balise (taggage raté, vieille copie), sur son **original via le
   manifeste**.
+- fichiers annexes (scans `jpg/jpeg`, `txt`, `doc/docx/odt`, `xls/xlsx/ods`) :
+  recopiés à l'identique dans l'arbre de sortie, mais **seulement s'ils ont
+  changé** (même taille et date au moins aussi récente : la copie est laissée
+  intacte). Ils comptent dans la progression (`[42/11622] annexe :
+  scans/front.jpg`) au lieu d'allonger en silence la fin du passage — la
+  recopie systématique coûtait ~30 s par passage sur 1 282 scans identiques
+  (86 Mo, disque mécanique).
 - `--prune` — liste, en fin de passage, les copies de sortie dont la source a
   disparu et les entrées de manifeste orphelines. `--prune --prune-delete`
   les supprime ; sans `--prune-delete` rien n'est touché (`--dry-run` par

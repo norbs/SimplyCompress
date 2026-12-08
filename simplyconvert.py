@@ -1359,6 +1359,21 @@ def _walk_meta_files(root: str, out_root: str):
                 yield os.path.join(dirpath, fn), rel_dir, stem, ext[1:].lower()
 
 
+def annexe_is_current(src: str, dst: str) -> bool:
+    """La copie d'un fichier annexe est-elle déjà identique à sa source ?
+
+    Même taille et date au moins aussi récente : `copy2` préserve les dates,
+    donc une source modifiée depuis la copie repasse par la case recopie.
+    Sans ce test, chaque passage réécrivait tous les scans (1 000+ fichiers,
+    ~30 s sur un disque mécanique pour des octets identiques).
+    """
+    try:
+        return (os.path.getsize(src) == os.path.getsize(dst)
+                and os.path.getmtime(dst) >= os.path.getmtime(src))
+    except OSError:
+        return False
+
+
 def cmd_prune(args) -> dict:
     """Nettoyage seul : copies sans source et entrées de manifeste périmées.
 
@@ -1451,12 +1466,19 @@ def cmd_compress(args) -> dict:
                                "command": getattr(args, "cmd", "compress"),
                                "source": src_root, "output": out_root,
                                "summary": {}, "failures": []}}
+    # Annexes (scans, livrets, tableurs) recopiées telles quelles : listées
+    # maintenant pour que le total de progression les couvre. Sans cela la
+    # phase restait muette à la fin du passage et ressemblait à un gel.
+    meta_jobs = list(_walk_meta_files(src_root, out_root))
+    total_jobs = len(files) + len(meta_jobs)
     jobs = max(1, min(int(getattr(args, "jobs", default_jobs()) or 1),
                       os.cpu_count() or 1))
     log(f"{len(files)} fichier(s) audio à traiter (auto-volume={'on' if args.auto_volume else 'off'}, "
         f"{args.bitrate} kbps, "
         f"{'vitesse maximale' if getattr(args, 'fast', False) else 'priorité basse'}, "
-        f"{jobs} encodage(s) en parallèle)")
+        f"{jobs} encodage(s) en parallèle)"
+        + (f", {len(meta_jobs)} fichier(s) annexe(s) recopié(s) si modifiés"
+           if meta_jobs else ""))
     check_free_space(out_root, estimate_output_bytes(files, out_root))
 
     # Même morceau dans plusieurs formats (« Titre.flac » + « Titre.mp3 ») :
@@ -1490,7 +1512,7 @@ def cmd_compress(args) -> dict:
         lisible même quand plusieurs encodages tournent en parallèle."""
         i, (src, rel_dir, stem, ext) = job
         rel_src = os.path.relpath(src, src_root)
-        tag = f"  [{i}/{len(files)}]"
+        tag = f"  [{i}/{total_jobs}]"
         lines: list = []
         out_dir = os.path.join(out_root, rel_dir)
         os.makedirs(out_dir, exist_ok=True)
@@ -1684,12 +1706,27 @@ def cmd_compress(args) -> dict:
     # Recopie exacte des fichiers annexes (jpg/jpeg/png/txt/doc/docx/odt/xls/
     # xlsx/ods) dans la sortie, même nom, écrasement si présent.
     meta_list: list[str] = []
-    for (src_meta, rel_dir, stem, ext) in _walk_meta_files(src_root, out_root):
+    meta_kept = 0
+    meta_run = 0
+    for j, (src_meta, rel_dir, stem, ext) in enumerate(meta_jobs, 1):
+        rel_meta = os.path.relpath(src_meta, src_root)
         out_dir = os.path.join(out_root, rel_dir)
-        os.makedirs(out_dir, exist_ok=True)
         dst = os.path.join(out_dir, f"{stem}.{ext}")
+        if annexe_is_current(src_meta, dst):
+            meta_kept += 1
+            meta_run += 1       # aucune ligne par fichier : résumé, comme audio
+            continue
+        if meta_run:
+            log(f"      {meta_run} annexe(s) déjà à jour")
+            meta_run = 0
+        # Même progression que l'encodage : le compteur suit le passage au lieu
+        # de rester figé pendant la recopie des scans.
+        log(f"  [{len(files) + j}/{total_jobs}] annexe : {rel_meta}")
+        os.makedirs(out_dir, exist_ok=True)
         shutil.copy2(src_meta, dst)
         meta_list.append(os.path.relpath(dst, out_root))
+    if meta_run:
+        log(f"      {meta_run} annexe(s) déjà à jour")
 
     save_manifest()
 
@@ -1712,16 +1749,14 @@ def cmd_compress(args) -> dict:
     log(f"Espace : {total_src // (1024 * 1024)} Mo → {total_out // (1024 * 1024)} Mo "
         f"(gagné : {(total_src - total_out) // (1024 * 1024)} Mo)")
 
-    if meta_list:
-        max_show = 50
-        shown = sorted(meta_list)[:max_show]
-        if len(meta_list) <= max_show:
-            log(f"\nFichiers annexe(s) recopié(s) telle quelle(s) : {len(meta_list)} ->\n    "
-                + "\n    ".join(shown))
-        else:
-            log(f"\nFichiers annexe(s) recopié(s) telle quelle(s) : {len(meta_list)} "
-                f"(liste tronquée aux 50 premiers) ->\n    "
-                + "\n    ".join(shown))
+    if meta_list or meta_kept:
+        log(f"\nFichiers annexe(s) : {len(meta_list)} recopié(s), "
+            f"{meta_kept} déjà à jour")
+        if meta_list:
+            shown = sorted(meta_list)[:50]
+            log("    " + "\n    ".join(shown))
+            if len(meta_list) > 50:
+                log(f"    … {len(meta_list) - 50} autre(s)")
 
     if suspects:
         log(f"\n{len(suspects)} sortie(s) suspecte(s) reconvertie(s) :")
