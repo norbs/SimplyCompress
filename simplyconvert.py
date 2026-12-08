@@ -2606,8 +2606,10 @@ def cmd_identify(args, compress_result=None):
             log(f"      échec inattendu : {type(e).__name__} : {e}")
             failed += 1
             unexpected += 1
+            # `unexpected: true` marque l'entrée pour le GUI : il peut nommer
+            # la copie fautive sans relire le journal (le chemin est `output`).
             failures.append({"source": None, "output": name,
-                             "stage": "identify",
+                             "stage": "identify", "unexpected": True,
                              "reason": f"erreur inattendue : "
                                        f"{type(e).__name__} : {e}"})
             continue

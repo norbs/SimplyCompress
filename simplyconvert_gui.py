@@ -170,12 +170,30 @@ def pending_note(items: list) -> str:
     return f"{prefix} — reprise prévue dans {human_duration(wait)}"
 
 
-def failures_note(count: int, unexpected: int = 0) -> str:
-    """« 4 échec(s) — voir le journal (dont 1 inattendu : bug probable) ».
+# Copies fautives nommées dans le panneau : au-delà, le compte suffit à le
+# rendre illisible (le journal, lui, garde toutes les lignes).
+UNEXPECTED_NAMES_SHOWN = 3
+
+
+def unexpected_failures(items: list) -> list:
+    """Copies dont l'échec vient du garde-fou (entrée `unexpected: true`)."""
+    names = []
+    for item in items or []:
+        if isinstance(item, dict) and item.get("unexpected"):
+            name = item.get("output") or item.get("source")
+            if name:
+                names.append(str(name))
+    return names
+
+
+def failures_note(count: int, unexpected: int = 0, names=()) -> str:
+    """« 4 échec(s) — voir le journal (dont 1 inattendu : bug probable) — a.ogg ».
 
     `unexpected` sépare les exceptions inattendues du moteur (bug ou fichier
     exotique) des échecs réseau passagers : les premières ne guériront pas
     d'un simple « réessayer », qui les relance pourtant comme les autres.
+    `names` (voir `unexpected_failures`) nomme les copies fautives sur place,
+    sans obliger à fouiller le journal.
     """
     try:
         count = int(count)
@@ -191,6 +209,12 @@ def failures_note(count: int, unexpected: int = 0) -> str:
     if unexpected > 0:
         note += (f" (dont {unexpected} inattendu(s) : bug probable, "
                  "pas une panne réseau)")
+        names = [str(name) for name in names or () if name]
+        shown = names[:UNEXPECTED_NAMES_SHOWN]
+        if shown:
+            note += " — " + ", ".join(shown)
+            if len(names) > len(shown):
+                note += f" (+{len(names) - len(shown)})"
     return note
 
 
@@ -857,8 +881,10 @@ class App(tk.Tk):
         self._failures = self._read_failures()
         self.meta_pending = self._read_meta_pending()
         notes = []
+        flagged = unexpected_failures(self._failures)
         note = failures_note(len(self._failures),
-                             self._read_summary().get("unexpected") or 0)
+                             self._read_summary().get("unexpected")
+                             or len(flagged), flagged)
         if note:
             notes.append(note)
         pending = pending_note(self.meta_pending)

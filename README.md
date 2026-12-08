@@ -39,7 +39,8 @@ journal. Après : **OUVRIR LE DOSSIER** pour la sortie, et **RÉESSAYER LES
 ÉCHECS** qui ne relance que les fichiers ratés (via le rapport du moteur) ; le
 panneau d'échecs précise combien d'entre eux sont des erreurs **inattendues**
 (`unexpected` du rapport), donc un bug ou un fichier exotique plutôt qu'une
-panne réseau passagère ; le bouton les relance comme les autres.
+panne réseau passagère, et nomme les copies fautives (trois au plus) ; le
+bouton les relance comme les autres.
 - **PAUSE / REPRENDRE** suspend le moteur et ses `ffmpeg` (groupe de
   processus, POSIX) ; l'annulation réveille le processus avant de l'arrêter.
   Sous Windows, la pause n'est pas disponible et le dit dans le journal.
@@ -121,7 +122,9 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 - `--report FICHIER` — rapport JSON de fin (résumé, espace gagné, doublons
   sautés, liste des échecs avec leur raison). Le compteur `failed` compte tous
   les échecs ; `unexpected`, à côté, ne compte que les exceptions inattendues
-  de l'identification. Par défaut : `<sortie>/.simplyconvert_report.json`.
+  de l'identification, et chaque entrée correspondante de `failures` porte
+  `unexpected: true` avec la copie fautive dans `output`. Par défaut :
+  `<sortie>/.simplyconvert_report.json`.
 - `--retry-report FICHIER` — ne retraite que ce que le rapport précédent
   laisse en suspens, au lieu de toute la bibliothèque : les échecs (y compris
   les erreurs inattendues), et les copies aux métadonnées incomplètes
@@ -165,8 +168,9 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   le passage continue au lieu de s'arrêter sur une trace.
 - Une exception inattendue pendant l'identification d'une copie (bug, format
   exotique) n'arrête pas le passage : elle est journalisée, listée dans
-  `failures` et comptée à part dans `unexpected`, puis les copies suivantes
-  sont traitées. Un échec réseau passager, lui, remplit `failed` sans
+  `failures` (entrée marquée `unexpected: true`, copie fautive dans `output`)
+  et comptée à part dans `unexpected`, puis les copies suivantes sont
+traittées. Un échec réseau passager, lui, remplit `failed` sans
   `unexpected`. Le compteur ne change pas la reprise : « RÉESSAYER LES ÉCHECS »
   (`--retry-report`) relance ces copies comme les autres. Il sert à voir, dans
   le panneau et le rapport, combien d'échecs sont des bugs plutôt que du

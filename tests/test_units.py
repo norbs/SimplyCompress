@@ -228,6 +228,25 @@ def test_gui_failures_note_separates_unexpected_errors():
     assert "1 inattendu(s)" in note and "bug" in note
     assert gui.failures_note(1, "") == "1 échec(s) — voir le journal"
 
+    # Les copies fautives sont nommées, sans noyer l'étiquette.
+    assert gui.failures_note(3, 1, ["Jazz/a.ogg"]).endswith(" — Jazz/a.ogg")
+    many = gui.failures_note(5, 4, [f"a{i}.ogg" for i in range(5)])
+    assert "a0.ogg, a1.ogg, a2.ogg" in many and "(+2)" in many
+    assert "a3.ogg" not in many
+    # Un échec réseau n'est jamais nommé : seul le garde-fou l'est.
+    assert gui.failures_note(1, 0, ["a.ogg"]) == "1 échec(s) — voir le journal"
+
+
+def test_gui_names_the_copies_flagged_by_the_guard(tmp_path, monkeypatch):
+    items = [{"output": "Jazz/a.ogg", "unexpected": True},
+             {"output": "b.ogg", "reason": "503 MusicBrainz"},
+             {"output": "c.ogg", "unexpected": False},
+             {"source": "d.flac", "unexpected": True},
+             "pas un dict"]
+    assert gui.unexpected_failures(items) == ["Jazz/a.ogg", "d.flac"]
+    assert gui.unexpected_failures([]) == []
+    assert gui.unexpected_failures(None) == []
+
 
 @pytest.mark.skipif(gui is None, reason="tkinter indisponible")
 def test_gui_human_duration():
@@ -1466,6 +1485,10 @@ def test_unexpected_exception_counts_one_failure(tmp_path, monkeypatch):
     assert lookups["n"] == 3
     assert data["summary"]["failed"] == 1
     assert data["summary"]["unexpected"] == 1
+    # L'entrée de `failures` est marquée et nomme la copie fautive : le GUI
+    # peut l'afficher sans relire le journal.
+    assert data["failures"][0]["unexpected"] is True
+    assert data["failures"][0]["output"].endswith(".ogg")
     assert data["summary"]["tagged"] == 2
     assert "ValueError" in data["failures"][0]["reason"]
     assert data["failures"][0]["stage"] == "identify"
