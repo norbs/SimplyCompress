@@ -190,7 +190,12 @@ traittées. Un échec réseau passager, lui, remplit `failed` sans
   individuellement (`pending` dans le cache). La copie est taguée quand même,
   puis les champs manquants sont redemandés seuls au passage suivant — sans
   nouvelle empreinte ni requête AcoustID — avec un backoff d'une heure, doublé
-  jusqu'à 6 h.
+  jusqu'à 6 h. Quand MusicBrainz n'a décidément rien à donner (ni année ni
+  genre pour ce release-group), la copie n'est plus rejouée à chaque passage :
+  un seul récapitulatif la signale (« N copie(s) déjà taguée(s) mais sans
+  année/genre : ignorée(s) »), elle reste dans `meta_pending` du rapport et
+  « réessayer les métadonnées » la redemande. Auparavant chacune coûtait
+  ~0,5 s et trois lignes de journal par passage, indéfiniment.
 - L'année et le genre déjà portés par l'original sont repris en priorité :
   aucune requête MusicBrainz si la source les fournit.
 - Un genre sans contenu (« Inconnu », « unknown », « ? ») n'est ni recopié ni

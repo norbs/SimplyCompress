@@ -1548,3 +1548,63 @@ def test_annexe_is_current_rules(tmp_path):
     dst.write_bytes(b"abc")
     os.utime(dst, (0, 0))                                      # plus ancienne
     assert sc.annexe_is_current(str(src), str(dst)) is False
+
+
+# ---------------------------------------------------------------------------
+# Copie complète pour nous : année/genre introuvables, ne pas la rejouer
+# ---------------------------------------------------------------------------
+
+def test_incomplete_copy_is_not_replayed_every_pass(tmp_path, monkeypatch,
+                                                    capsys):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+
+    called = []
+    _stub_identification(monkeypatch, called)
+    # Un groupe MusicBrainz qui n'a ni année ni genre pour ce disque.
+    monkeypatch.setattr(sc, "fetch_album_info",
+                        lambda rec, **kw: (None, "", "", None, "grp-1"))
+    attempts = []
+    monkeypatch.setattr(sc, "fetch_group_extras",
+                        lambda *a, **k: (attempts.append(k), ("", ""))[1])
+    covers = []
+    monkeypatch.setattr(sc, "fetch_cover",
+                        lambda gid, cache_dir="": covers.append(gid))
+
+    first = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+    assert first["summary"]["tagged"] == 1
+    assert first["summary"]["meta_pending"] == 1   # il manque année + genre
+    capsys.readouterr()
+
+    # 2e passage : la reprise est due, elle tente puis laisse la copie telle
+    # quelle — sans réécrire les balises ni retélécharger la pochette.
+    second = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+    text = capsys.readouterr().out
+    assert attempts, "la tentative périodique doit avoir lieu"
+    assert "année/genre introuvables : copie laissée telle quelle" in text
+    assert covers == []                            # aucune pochette cherchée
+    assert second["summary"]["tagged"] == 0
+    assert second["summary"]["meta_pending"] == 1
+
+    # 3e passage : le backoff court encore, la copie est ignorée sans aucune
+    # ligne de traitement (ni empreinte, ni pochette, ni requête).
+    monkeypatch.setattr(sc, "fetch_group_extras",
+                        lambda *a, **k: pytest.fail("reprise non due"))
+    third = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+    text = capsys.readouterr().out
+    assert "1 copie(s) déjà taguée(s) mais sans année/genre" in text
+    assert "[1/1]" not in text
+    assert covers == []
+    assert third["summary"]["meta_pending"] == 1    # toujours visible au rapport
+
+
+def test_delta_text_rounds_and_hides_unknown():
+    assert sc.delta_text(1.3600000000000136) == "1.4 s"
+    assert sc.delta_text(0) == "0.0 s"
+    assert sc.delta_text(10 ** 9) == "?"          # durée inconnue
+    assert sc.delta_text(None) == "?"
+    assert sc.delta_text("12") == "12.0 s"

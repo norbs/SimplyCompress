@@ -861,6 +861,40 @@ def meta_retry_due(record: dict, now=None) -> bool:
     return float(record.get("meta_next_try") or 0) <= current
 
 
+def delta_text(delta) -> str:
+    """« 1.4 s », ou « ? » quand MusicBrainz n'annonce aucune durée.
+
+    L'écart de durées est un flottant calculé en secondes : l'afficher brut
+    donnait « Δ1.3600000000000136s » pour un simple arrondi.
+    """
+    try:
+        value = float(delta)
+    except (TypeError, ValueError):
+        return "?"
+    return "?" if value >= 10 ** 6 else f"{value:.1f} s"
+
+
+def tags_match_entry(path: str, entry: dict) -> bool:
+    """Les balises de la copie portent-elles déjà tout ce que le cache sait ?
+
+    Vrai pour une copie qu'on ne peut plus compléter : elle affiche le
+    résultat connu et seuls des champs que MusicBrainz n'a pas (année, genre)
+    manquent. La réécrire ou retélécharger sa pochette ne changerait rien.
+    """
+    try:
+        audio = MutagenFile(path, easy=True)
+        tags = (audio.tags or {}) if audio is not None else {}
+    except (MutagenError, OSError, TypeError, AttributeError):
+        return False
+    return tags_up_to_date(tags, {
+        "title": entry.get("title") or "",
+        "artist": entry.get("artist") or "",
+        "album": entry.get("album") or "",
+        "date": entry.get("year") or "",
+        "genre": entry.get("genre") or "",
+    })
+
+
 def meta_pending_entry(name: str, entry: dict):
     """Ligne de rapport pour une copie à qui il manque encore des champs."""
     pending = missing_fields(entry)
@@ -2466,6 +2500,9 @@ def cmd_identify(args, compress_result=None):
     computed = fingerprints_ahead(fresh, jobs, fpcalc) if fresh else iter(())
 
     ok = no_match = failed = cached_hits = 0
+    # Copies complètes pour nous : seuls des champs que MusicBrainz n'a pas
+    # (année, genre) manquent et les balises sont déjà écrites.
+    incomplete = 0
     # Sous-compteur des échecs : une exception inattendue est un bug (ou un
     # fichier exotique), pas une panne réseau passagère. La reprise reste la
     # même (--retry-report relance aussi ces copies) ; le rapport et le GUI
@@ -2475,6 +2512,21 @@ def cmd_identify(args, compress_result=None):
     meta_pending: list = []
     for i, path in enumerate(pending, 1):
         name = os.path.relpath(path, out_root)
+        # Copie déjà taguée à qui il ne manque qu'un champ que MusicBrainz ne
+        # fournit pas : rien à écrire, ni pochette à retélécharger. La rejouer
+        # à chaque passage coûtait ~0,5 s par copie pour zéro changement ;
+        # elle reste listée dans `meta_pending` du rapport, d'où « réessayer
+        # les métadonnées » peut la redemander. Une tentative reste faite dès
+        # que le backoff l'autorise (voir plus bas).
+        known = cached_entries[path]
+        if (known is not None and missing_fields(known)
+                and not (force_retry or meta_retry_due(known))
+                and tags_match_entry(path, known)):
+            incomplete += 1
+            item = meta_pending_entry(name, known)
+            if item:
+                meta_pending.append(item)
+            continue
         log(f"  [{i}/{len(pending)}] {name}")
         t0 = time.monotonic()
         try:
@@ -2509,6 +2561,20 @@ def cmd_identify(args, compress_result=None):
                         log("      (année et genre complétés depuis MusicBrainz)")
                     cached = mark_meta_retry(cached)
                 entry = cached
+                if missing_fields(entry) and tags_match_entry(path, entry):
+                    # La tentative de reprise n'a rien donné (MusicBrainz muet,
+                    # disjoncteur ouvert…) : ne pas réécrire les balises ni
+                    # retélécharger la pochette. `put` conserve le nouveau
+                    # rendez-vous du backoff, sinon la copie se retenterait à
+                    # chaque passage.
+                    lookup_cache.put(path, entry, drop_key=cache_key)
+                    incomplete += 1
+                    item = meta_pending_entry(name, entry)
+                    if item:
+                        meta_pending.append(item)
+                    log("      (année/genre introuvables : copie laissée telle "
+                        "quelle)")
+                    continue
                 cover = (None if has_embedded_cover(path)
                          else fetch_cover(group_id, cover_dir))
                 log("      (cache : empreinte et requêtes évitées)")
@@ -2630,7 +2696,8 @@ def cmd_identify(args, compress_result=None):
                 meta_pending.append(pending_item)
             log(f"      « {title} » — {artist}" + (f" — {album} ({year})" if album else "")
                 + (f" — {genre}" if genre else "")
-                + f"  (score {score:.2f}, Δ{delta}s, {time.monotonic() - t0:.1f} s)")
+                + f"  (score {score:.2f}, Δ{delta_text(delta)}, "
+                f"{time.monotonic() - t0:.1f} s)")
             ok += 1
         except Exception as e:      # garde-fou par copie
             # Une exception inattendue (mutagen qui lève autre chose, un
@@ -2649,10 +2716,16 @@ def cmd_identify(args, compress_result=None):
                                        f"{type(e).__name__} : {e}"})
             continue
     lookup_cache.save()
+    if incomplete:
+        log(f"\n{incomplete} copie(s) déjà taguée(s) mais sans année/genre : "
+            "ignorée(s) ce passage (listées dans meta_pending du rapport ; "
+            "« réessayer les métadonnées » les redemande)")
     summary = (f"\nIdentification : {ok} tagués, {no_match} sans correspondance, "
                f"{failed} échecs")
     if unexpected:
         summary += f" (dont {unexpected} inattendu(s) : bug probable)"
+    if incomplete:
+        summary += f", {incomplete} sans année/genre (MusicBrainz muet)"
     if cached_hits:
         summary += f", {cached_hits} depuis le cache"
     if already_tagged:
