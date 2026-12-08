@@ -1602,6 +1602,127 @@ def test_incomplete_copy_is_not_replayed_every_pass(tmp_path, monkeypatch,
     assert third["summary"]["meta_pending"] == 1    # toujours visible au rapport
 
 
+def test_tagged_index_spares_tag_reads(tmp_path, monkeypatch):
+    copy = tmp_path / "a.ogg"
+    copy.write_bytes(b"x" * 10)
+    index_path = tmp_path / "tagged.json"
+    index = sc.TaggedIndex(str(index_path))
+    assert index.state(str(copy)) is None        # rien de connu
+
+    index.mark(str(copy), [], "Claude Nougaro")
+    assert index.state(str(copy))["pending"] == []
+    index.save()
+    reloaded = sc.TaggedIndex(str(index_path))
+    assert reloaded.state(str(copy))["artist"] == "Claude Nougaro"
+
+    # Plus aucune lecture de balise n'est nécessaire pour ces deux filtres.
+    monkeypatch.setattr(sc, "MutagenFile",
+                        lambda *a, **k: pytest.fail("balises relues"))
+    assert sc.needs_identification(str(copy), reloaded) is False
+    assert sc.ignored_artist(str(copy), {"claude nougaro"},
+                             known_artist="Claude Nougaro") \
+        == "Claude Nougaro"
+    assert sc.ignored_artist(str(copy), {"autre"},
+                             known_artist="Claude Nougaro") == ""
+    entry = {"title": "T", "artist": "A", "album": "",
+             "year": "", "genre": ""}
+    reloaded.mark(str(copy), ["year", "genre"], "A")
+    assert sc.tags_match_entry(str(copy), entry, reloaded) is True
+
+    # Copie réécrite : taille (ou date) différente, entrée périmée.
+    copy.write_bytes(b"x" * 11)
+    assert reloaded.state(str(copy)) is None
+
+
+def test_second_identify_does_not_open_the_copies(tmp_path, monkeypatch,
+                                                  capsys):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+
+    calls = []
+    _stub_identification(monkeypatch, calls)
+    # Album, année et genre fournis : les deux copies deviennent complètes.
+    monkeypatch.setattr(sc, "fetch_album_info",
+                        lambda rec, **kw: ("Album", "1999", "pop", None, ""))
+    first = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+    assert first["summary"]["tagged"] == 2
+    capsys.readouterr()
+
+    real = sc.MutagenFile
+    opened = []
+
+    def counting(path, *args, **kwargs):
+        opened.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(sc, "MutagenFile", counting)
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "identify", str(src),
+                         "-o", str(out), "--report", str(tmp_path / "id2.json"),
+                         "--jobs", "1"])
+    sc.main()
+    text = capsys.readouterr().out
+    assert opened == []                  # plus une seule balise relue
+    assert "reconnues par l'index, balises non relues" in text
+    assert "Rien à identifier" in text
+
+
+def test_index_fills_itself_from_copies_never_identified(tmp_path, monkeypatch,
+                                                         capsys):
+    """Le premier passage inscrit aussi les copies complètes d'origine.
+
+    Elles n'écrivent jamais rien : sans ce marquage, l'index restait vide
+    pour elles et chaque passage relisait leurs balises (constaté sur la
+    bibliothèque réelle : 7 951 copies, aucune entrée d'index).
+    """
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+
+    # Copies complètes avant tout passage d'identification.
+    for path in sorted(out.glob("*.ogg")):
+        audio = sc.MutagenFile(str(path), easy=True)
+        sc.write_fields(audio, {"title": "Titre", "artist": "Artiste",
+                                "album": "Album", "date": "1999",
+                                "genre": "pop"})
+        audio.save()
+    capsys.readouterr()
+
+    monkeypatch.setattr(sc, "find_fpcalc",
+                        lambda: pytest.fail("fpcalc demandé sans rien à faire"))
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "identify", str(src),
+                         "-o", str(out)])
+    sc.main()
+    assert "Rien à identifier" in capsys.readouterr().out
+
+    index = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+    assert len(index.data) == 2
+    assert all(not entry["pending"] for entry in index.data.values())
+
+    real = sc.MutagenFile
+    opened = []
+
+    def counting(path, *args, **kwargs):
+        opened.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(sc, "MutagenFile", counting)
+    sc.main()
+    text = capsys.readouterr().out
+    assert opened == []                  # index rempli : rien à relire
+    assert "2 reconnues par l'index, balises non relues" in text
+
+
 def test_delta_text_rounds_and_hides_unknown():
     assert sc.delta_text(1.3600000000000136) == "1.4 s"
     assert sc.delta_text(0) == "0.0 s"

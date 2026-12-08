@@ -156,6 +156,20 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   scans/front.jpg`) au lieu d'allonger en silence la fin du passage — la
   recopie systématique coûtait ~30 s par passage sur 1 282 scans identiques
   (86 Mo, disque mécanique).
+- index « déjà taguée » (`.simplyconvert_tagged.json` dans le dossier de
+  sortie, à côté du manifeste) : pour chaque copie, sa taille, sa date, les
+  champs encore manquants et son artiste. `identify` s'en sert pour écarter
+  une copie complète ou une copie incomplète mais à jour **sans ouvrir le
+  fichier** — relire les balises de 10 000 copies coûtait plusieurs minutes à
+  chaque passage. Une copie réécrite change de taille ou de date : l'entrée
+  est ignorée et les balises relues. Le supprimer ne coûte qu'un passage plus
+  lent, jamais une identification erronée. Le premier passage sur un dossier
+  déjà tagué remplit l'index en lisant chaque copie **une seule fois** (les
+  deux filtres, artiste exclu et champs à remplir, partagent cette lecture) ;
+  les suivants journalisent « N copie(s) déjà taguée(s) — ignorées, aucun
+  téléchargement (N reconnues par l'index, balises non relues) ». Mesuré sur
+  la bibliothèque réelle (7 951 copies) : remplissage ~5 min une fois, puis
+  plus aucune balise relue.
 - `--prune` — liste, en fin de passage, les copies de sortie dont la source a
   disparu et les entrées de manifeste orphelines. `--prune --prune-delete`
   les supprime ; sans `--prune-delete` rien n'est touché (`--dry-run` par

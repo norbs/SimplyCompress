@@ -158,6 +158,10 @@ MANIFEST_SAVE_INTERVAL_S = 60.0
 MANIFEST_SAVE_EVERY = 200
 RG_CACHE_NAME = ".simplyconvert_rg_cache.json"
 LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
+# Index « déjà taguée » : quelle copie porte déjà ses balises (taille + date).
+# Sans lui, `identify` relisait les balises de TOUTES les copies à chaque
+# passage — 10 340 fichiers, ~7 min sur un disque mécanique.
+TAGGED_INDEX_NAME = ".simplyconvert_tagged.json"
 # Pochettes récupérées, une par release-group : une bibliothèque entière ne
 # télécharge plus la même image pour chaque copie et à chaque passage.
 COVER_CACHE_NAME = ".simplyconvert_covers"
@@ -681,6 +685,80 @@ class RgCache:
             self.dropped.clear()
 
 
+class TaggedIndex:
+    """Index « déjà taguée » : quelle copie porte déjà ses balises.
+
+    Une entrée est validée par la taille et la date de la copie : réécrite,
+    elle change de clé et ses balises sont relues. `pending` rappelle les
+    champs que MusicBrainz n'a pas fournis (année, genre) — une copie
+    incomplète mais à jour n'est alors pas relue non plus, elle est écartée
+    par `identify` sans ouvrir le fichier.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.data: dict = {}
+        self.dirty = False
+        self.lock = threading.Lock()
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if isinstance(entries, dict):
+            self.data = entries
+
+    def state(self, copy_path: str):
+        """Entrée encore valable pour ce fichier (taille et date identiques)."""
+        with self.lock:
+            entry = self.data.get(copy_path)
+        if not isinstance(entry, dict):
+            return None
+        try:
+            st = os.stat(copy_path)
+        except OSError:
+            return None
+        if (st.st_size != entry.get("size")
+                or int(st.st_mtime) != entry.get("mtime")):
+            return None
+        return entry
+
+    def mark(self, copy_path: str, pending, artist: str = "") -> None:
+        """Enregistre l'état d'une copie après vérification de ses balises.
+
+        `artist` sert à la liste des artistes exclus : la comparer depuis
+        l'index évite une lecture de balises par copie et par passage.
+        """
+        try:
+            st = os.stat(copy_path)
+        except OSError:
+            return
+        with self.lock:
+            self.data[copy_path] = {
+                "size": st.st_size, "mtime": int(st.st_mtime),
+                "pending": [str(field) for field in pending or ()],
+                "artist": str(artist or ""), "at": int(time.time())}
+            self.dirty = True
+
+    def save(self) -> None:
+        with self.lock:
+            if not self.dirty:
+                return
+            # Une copie supprimée ne doit pas garder son entrée pour toujours.
+            entries = {k: v for k, v in self.data.items()
+                       if os.path.exists(k)}
+            tmp = self.path + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"version": 1, "entries": entries}, f)
+                os.replace(tmp, self.path)
+            except OSError:
+                return
+            self.data = entries
+            self.dirty = False
+
+
 class LookupCache(RgCache):
     """Résultat d'identification déjà obtenu pour un fichier (clé = chemin,
     taille, mtime) : l'empreinte et les requêtes AcoustID/MusicBrainz ne sont
@@ -776,17 +854,24 @@ def file_artist_names(path: str) -> list:
     return artist_names(tags) if tags else []
 
 
-def ignored_artist(path: str, names=(), fallback: str = "") -> str:
+def ignored_artist(path: str, names=(), fallback: str = "",
+                   known_artist=None) -> str:
     """Artiste exclu de l'identification, sinon "".
 
     L'artiste est lu sur la copie ; si elle n'a aucune balise (copie neuve dont
     le taggage a échoué), `fallback` — l'original via le manifeste — fait foi.
     Aucune empreinte ni requête n'est faite pour ces copies : elles restent
     telles quelles.
+
+    `known_artist` (artiste lu dans l'index) évite d'ouvrir la copie ; une
+    valeur vide reste une vraie réponse (l'index dit qu'il n'y a pas
+    d'artiste), seul `None` déclenche la lecture.
     """
     wanted = {normalize_artist(name) for name in names or ()}
     if not wanted:
         return ""
+    if known_artist is not None:
+        return known_artist if normalize_artist(known_artist) in wanted else ""
     for candidate in (path, fallback):
         if not candidate:
             continue
@@ -874,13 +959,20 @@ def delta_text(delta) -> str:
     return "?" if value >= 10 ** 6 else f"{value:.1f} s"
 
 
-def tags_match_entry(path: str, entry: dict) -> bool:
+def tags_match_entry(path: str, entry: dict, tagged=None) -> bool:
     """Les balises de la copie portent-elles déjà tout ce que le cache sait ?
 
     Vrai pour une copie qu'on ne peut plus compléter : elle affiche le
     résultat connu et seuls des champs que MusicBrainz n'a pas (année, genre)
     manquent. La réécrire ou retélécharger sa pochette ne changerait rien.
+    Avec `tagged` (index disque), la réponse vient de l'index quand il décrit
+    encore cette copie — aucune balise relue.
     """
+    if tagged is not None:
+        state = tagged.state(path)
+        if (state is not None
+                and list(state.get("pending") or []) == missing_fields(entry)):
+            return True
     try:
         audio = MutagenFile(path, easy=True)
         tags = (audio.tags or {}) if audio is not None else {}
@@ -2348,15 +2440,13 @@ def fingerprints_ahead(paths, jobs: int, fpcalc: str):
                     probe_and_fingerprint, following, fpcalc)))
 
 
-def needs_identification(path: str) -> bool:
-    """True when "identify" has something to fill in on this file.
+def copy_tag_state(path: str):
+    """(identification nécessaire, artiste) en une seule lecture de balises.
 
-    Exact mirror of Track.needsIdentification() on Android: identification
-    writes artist, title, album, year and genre, so a file counts as pending
-    as soon as ONE of them is missing. A fully tagged file is therefore
-    never sent to AcoustID/MusicBrainz — no fingerprint, no request — which
-    is what keeps repeat runs offline (parity with the app's "Identify
-    songs" target filter).
+    Les deux filtres d'entrée d'`identify` ont besoin de la même lecture :
+    `needs_identification` pour savoir s'il reste des champs à remplir, la
+    liste d'artistes exclus pour l'artiste. Les tenir séparés relisait chaque
+    fichier deux fois lors du premier passage.
     """
     try:
         audio = MutagenFile(path, easy=True)
@@ -2364,7 +2454,7 @@ def needs_identification(path: str) -> bool:
     except (MutagenError, OSError):
         tags = None
     if not tags:
-        return True
+        return True, ""
 
     def present(*keys):
         for k in keys:
@@ -2376,8 +2466,30 @@ def needs_identification(path: str) -> bool:
                 return True
         return False
 
-    return not (present("title") and present("artist") and present("album")
-                and present("date", "year") and present("genre"))
+    needs = not (present("title") and present("artist") and present("album")
+                 and present("date", "year") and present("genre"))
+    names = artist_names(tags)
+    return needs, (names[0] if names else "")
+
+
+def needs_identification(path: str, tagged=None) -> bool:
+    """True when "identify" has something to fill in on this file.
+
+    Exact mirror of Track.needsIdentification() on Android: identification
+    writes artist, title, album, year and genre, so a file counts as pending
+    as soon as ONE of them is missing. A fully tagged file is therefore
+    never sent to AcoustID/MusicBrainz — no fingerprint, no request — which
+    is what keeps repeat runs offline (parity with the app's "Identify
+    songs" target filter).
+
+    Avec `tagged` (index disque), une copie déjà complète est reconnue par sa
+    taille et sa date : aucune balise n'est relue.
+    """
+    if tagged is not None:
+        state = tagged.state(path)
+        if state is not None and not state.get("pending"):
+            return False
+    return copy_tag_state(path)[0]
 
 
 def cmd_identify(args, compress_result=None):
@@ -2427,28 +2539,11 @@ def cmd_identify(args, compress_result=None):
                 if isinstance(out_rel, str)}
                if src_root and manifest else {})
 
-    # Artistes exclus (disques parlés…) : ni empreinte, ni requête, ni
-    # balise écrite. La liste vient du fichier de configuration (jamais du
-    # code) ; l'artiste est lu sur la copie, à défaut sur son original via le
-    # manifeste. Filtré avant tout le reste pour ne rien payer.
-    skip_names = load_skip_artists()
-    skip_names.update(getattr(args, "skip_artist", None) or ())
-    ignored: dict = {}
-    remaining = []
-    for path in files:
-        ignored_name = ignored_artist(
-            path, skip_names, sources.get(os.path.abspath(path), ""))
-        if ignored_name:
-            ignored[ignored_name] = ignored.get(ignored_name, 0) + 1
-        else:
-            remaining.append(path)
-    for ignored_name, count in sorted(ignored.items()):
-        log(f"({count} copie(s) de « {ignored_name} » ignorée(s) : artiste "
-            "exclu de l'identification)")
-    files = remaining
-    skipped_artists = sum(ignored.values())
+    # Index « déjà taguée » : lu une fois, consulté par tous les filtres
+    # (artiste exclu, balises déjà en place) pour ne pas rouvrir les copies
+    # à chaque passage.
+    tagged = TaggedIndex(os.path.join(out_root, TAGGED_INDEX_NAME))
 
-    # Offline short-circuit (mirror of Track.needsIdentification): a copy
     # Reprise ciblée : ne retraiter que les copies en échec du rapport
     # précédent (le GUI réutilise son rapport pour le bouton « réessayer »).
     retry_report = getattr(args, "retry_report", None)
@@ -2464,15 +2559,82 @@ def cmd_identify(args, compress_result=None):
             log("Rien à reprendre : plus aucune copie du rapport en échec.")
             return None
 
+    # Une seule lecture de balises par copie sans entrée d'index : les deux
+    # filtres qui suivent (artiste exclu, champs à remplir) lisaient chacun le
+    # fichier, soit deux parcours disque complets au premier passage.
+    index_states: dict = {}
+    tag_states: dict = {}
+    for path in files:
+        state = tagged.state(path)
+        index_states[path] = state
+        if state is None:
+            needs, artist = copy_tag_state(path)
+            tag_states[path] = (needs, artist)
+            if not needs:
+                # Complète : on l'inscrit tout de suite, même si le filtre
+                # des artistes exclus l'écarte ensuite — elle n'écrit jamais
+                # rien, donc aucun autre passage ne la marquerait et elle
+                # serait relue indéfiniment.
+                tagged.mark(path, [], artist)
+
+    # Artistes exclus (disques parlés…) : ni empreinte, ni requête, ni
+    # balise écrite. La liste vient du fichier de configuration (jamais du
+    # code) ; l'artiste est lu sur la copie, à défaut sur son original via le
+    # manifeste. Filtré avant tout le reste pour ne rien payer.
+    skip_names = load_skip_artists()
+    skip_names.update(getattr(args, "skip_artist", None) or ())
+    ignored: dict = {}
+    remaining = []
+    for path in files:
+        # Artiste connu (index ou lecture unique) : aucune balise relue ici.
+        state = index_states.get(path)
+        if state is not None:
+            known_artist = state.get("artist")
+        else:
+            known_artist = tag_states[path][1]
+        ignored_name = ignored_artist(
+            path, skip_names, sources.get(os.path.abspath(path), ""),
+            known_artist=known_artist or None)
+        if ignored_name:
+            ignored[ignored_name] = ignored.get(ignored_name, 0) + 1
+        else:
+            remaining.append(path)
+    for ignored_name, count in sorted(ignored.items()):
+        log(f"({count} copie(s) de « {ignored_name} » ignorée(s) : artiste "
+            "exclu de l'identification)")
+    files = remaining
+    skipped_artists = sum(ignored.values())
+
+    # Offline short-circuit (mirror of Track.needsIdentification): a copy
     # that already carries artist/title/album/year/genre needs nothing from
     # the network. Filtered BEFORE find_fpcalc, so a fully tagged tree
-    # requires neither fpcalc nor connectivity at all.
-    pending = [f for f in files if needs_identification(f)]
+    # requires neither fpcalc nor connectivity at all. L'index « déjà taguée »
+    # évite d'ouvrir chaque copie : sur 10 000 fichiers, relire les balises
+    # coûtait plusieurs minutes à chaque passage.
+    pending = []
+    index_hits = 0
+    for path in files:
+        state = index_states.get(path)
+        if state is not None:
+            if state.get("pending"):
+                # Année/genre que MusicBrainz n'a pas fournis : la copie reste
+                # candidate (pour la reprise), sans relire ses balises.
+                pending.append(path)
+            else:
+                index_hits += 1     # déjà complète : rien à ouvrir
+            continue
+        # Pas d'entrée d'index : la lecture faite pour l'artiste exclu sert.
+        needs, _artist = tag_states[path]
+        if needs:
+            pending.append(path)
     already_tagged = len(files) - len(pending)
     if already_tagged:
+        detail = (f" ({index_hits} reconnues par l'index, balises non relues)"
+                  if index_hits else "")
         log(f"\n{already_tagged} copie(s) déjà taguée(s) — ignorées, "
-            "aucun téléchargement")
+            f"aucun téléchargement{detail}")
     if not pending:
+        tagged.save()               # index rempli : les prochains passages
         log("Rien à identifier : toutes les copies portent déjà artiste, "
             "titre, album, année et genre.")
         return
@@ -2521,7 +2683,8 @@ def cmd_identify(args, compress_result=None):
         known = cached_entries[path]
         if (known is not None and missing_fields(known)
                 and not (force_retry or meta_retry_due(known))
-                and tags_match_entry(path, known)):
+                and tags_match_entry(path, known, tagged)):
+            tagged.mark(path, missing_fields(known), known.get("artist"))
             incomplete += 1
             item = meta_pending_entry(name, known)
             if item:
@@ -2561,13 +2724,16 @@ def cmd_identify(args, compress_result=None):
                         log("      (année et genre complétés depuis MusicBrainz)")
                     cached = mark_meta_retry(cached)
                 entry = cached
-                if missing_fields(entry) and tags_match_entry(path, entry):
+                if (missing_fields(entry)
+                        and tags_match_entry(path, entry, tagged)):
                     # La tentative de reprise n'a rien donné (MusicBrainz muet,
                     # disjoncteur ouvert…) : ne pas réécrire les balises ni
                     # retélécharger la pochette. `put` conserve le nouveau
                     # rendez-vous du backoff, sinon la copie se retenterait à
                     # chaque passage.
                     lookup_cache.put(path, entry, drop_key=cache_key)
+                    tagged.mark(path, missing_fields(entry),
+                                entry.get("artist"))
                     incomplete += 1
                     item = meta_pending_entry(name, entry)
                     if item:
@@ -2691,6 +2857,7 @@ def cmd_identify(args, compress_result=None):
             # caduque au run suivant et les champs manquants repartent pour une
             # empreinte et une requête AcoustID au lieu d'une simple reprise.
             lookup_cache.put(path, entry, drop_key=cache_key)
+            tagged.mark(path, missing_fields(entry), entry.get("artist"))
             pending_item = meta_pending_entry(name, entry)
             if pending_item:
                 meta_pending.append(pending_item)
@@ -2716,6 +2883,7 @@ def cmd_identify(args, compress_result=None):
                                        f"{type(e).__name__} : {e}"})
             continue
     lookup_cache.save()
+    tagged.save()
     if incomplete:
         log(f"\n{incomplete} copie(s) déjà taguée(s) mais sans année/genre : "
             "ignorée(s) ce passage (listées dans meta_pending du rapport ; "
