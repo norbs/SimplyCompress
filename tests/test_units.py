@@ -701,10 +701,14 @@ def test_dropped_cache_key_is_not_resurrected_by_the_save_merge(tmp_path):
 class _FakeText:
     """Widget Tk minimal : la pompe et le battement ne touchent que ceci."""
 
-    def __init__(self):
+    def __init__(self, bottom: bool = True):
         self.lines = []
         self.sees = 0
         self.state = "normal"
+        self.bottom = bottom            # la vue est-elle collée à la fin ?
+
+    def yview(self):
+        return (0.0, 1.0) if self.bottom else (0.0, 0.5)
 
     def tag_configure(self, *args, **kwargs):
         pass
@@ -748,6 +752,24 @@ def test_log_pump_bounds_a_burst_and_keeps_one_scroll():
     assert len(widget.lines) == 1 + gui.MAX_LINES_PER_PUMP
     assert log.q.qsize() == gui.MAX_LINES_PER_PUMP     # le reste attend
     assert widget.sees == 2                            # un seul see() par lot
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_log_does_not_jump_back_while_the_view_is_scrolled_up():
+    """Journal remonté : l'arrivée de lignes ne doit pas ramener en bas."""
+    widget = _FakeText(bottom=False)
+    log = gui.ApplyLog(widget, queue.Queue())
+    for i in range(3):
+        log.q.put(f"ligne {i}")
+    log.pump()
+    assert len(widget.lines) == 3
+    assert widget.sees == 0                 # pas de see() : la vue reste où elle est
+
+    # Revenu en bas : le journal suit de nouveau.
+    widget.bottom = True
+    log.q.put("ligne 3")
+    log.pump()
+    assert widget.sees == 1
 
 
 @pytest.mark.skipif(gui is None, reason="tkinter indisponible")
@@ -1158,7 +1180,9 @@ def _stub_identification(monkeypatch, called):
             {"title": "Titre", "artists": [{"name": "Artiste"}],
              "duration": 1}]}]})
     monkeypatch.setattr(sc, "fetch_album_info",
-                        lambda rec, **kw: (None, "", "", None, ""))
+                        lambda rec, **kw: (None, "", "", None, "", ""))
+    # Aucun test ne touche MusicBrainz : le genre d'artiste est neutralisé.
+    monkeypatch.setattr(sc, "artist_genre", lambda *a, **k: "")
 
 
 def test_artist_blocklist_skips_identification(tmp_path, monkeypatch):
@@ -1268,7 +1292,7 @@ def test_retry_report_bypasses_pending_backoff(tmp_path, monkeypatch):
 
     calls = []
     monkeypatch.setattr(sc, "fetch_group_extras",
-                        lambda gid, **kw: calls.append(gid) or ("1990", "Rock"))
+                        lambda gid, **kw: calls.append(gid) or ("1990", "Rock", ""))
     monkeypatch.setattr(sc, "fetch_cover", lambda *a, **k: None)
 
     arm_cache()
@@ -1306,9 +1330,10 @@ def test_embedded_cover_skips_the_download(tmp_path, monkeypatch):
                         lambda *a, **k: pytest.fail("pochette téléchargée"))
     rec = {"releasegroups": [{"id": "gid", "title": "Alb",
                               "first-release-date": "1990"}]}
-    album, year, genre, cover, gid = sc.fetch_album_info(
+    album, year, genre, cover, gid, artist_id = sc.fetch_album_info(
         rec, needs_year=False, needs_genre=False, need_cover=False)
-    assert (album, year, genre, cover, gid) == ("Alb", "1990", "", None, "gid")
+    assert (album, year, genre, cover, gid, artist_id) == (
+        "Alb", "1990", "", None, "gid", "")
 
 
 def test_lookup_cache_sweep_keeps_fresh_entries(tmp_path):
@@ -1567,10 +1592,11 @@ def test_incomplete_copy_is_not_replayed_every_pass(tmp_path, monkeypatch,
     _stub_identification(monkeypatch, called)
     # Un groupe MusicBrainz qui n'a ni année ni genre pour ce disque.
     monkeypatch.setattr(sc, "fetch_album_info",
-                        lambda rec, **kw: (None, "", "", None, "grp-1"))
+                        lambda rec, **kw: (None, "", "", None, "grp-1", ""))
     attempts = []
     monkeypatch.setattr(sc, "fetch_group_extras",
-                        lambda *a, **k: (attempts.append(k), ("", ""))[1])
+                        lambda *a, **k: (attempts.append(k), ("", "", ""))[1])
+    monkeypatch.setattr(sc, "artist_genre", lambda *a, **k: "")
     covers = []
     monkeypatch.setattr(sc, "fetch_cover",
                         lambda gid, cache_dir="": covers.append(gid))
@@ -1648,7 +1674,8 @@ def test_second_identify_does_not_open_the_copies(tmp_path, monkeypatch,
     _stub_identification(monkeypatch, calls)
     # Album, année et genre fournis : les deux copies deviennent complètes.
     monkeypatch.setattr(sc, "fetch_album_info",
-                        lambda rec, **kw: ("Album", "1999", "pop", None, ""))
+                        lambda rec, **kw: ("Album", "1999", "pop", None, "",
+                                           ""))
     first = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
     assert first["summary"]["tagged"] == 2
     capsys.readouterr()
@@ -1721,6 +1748,502 @@ def test_index_fills_itself_from_copies_never_identified(tmp_path, monkeypatch,
     text = capsys.readouterr().out
     assert opened == []                  # index rempli : rien à relire
     assert "2 reconnues par l'index, balises non relues" in text
+
+
+def test_index_from_an_older_rule_is_rebuilt(tmp_path):
+    """Un index produit par une règle précédente ne vaut plus rien."""
+    path = tmp_path / "tagged.json"
+    copy = tmp_path / "a.ogg"
+    copy.write_bytes(b"x" * 10)
+    path.write_text(json.dumps({"version": 1, "entries": {
+        str(copy): {"size": 10, "mtime": int(copy.stat().st_mtime),
+                    "pending": [], "artist": "A", "at": 0}}}),
+        encoding="utf-8")
+
+    index = sc.TaggedIndex(str(path))
+    assert index.data == {}              # verdicts périmés : ignorés
+    assert index.dirty is True           # et l'index sera réécrit
+
+    index.mark(str(copy), [], "A")
+    index.save()
+    with open(str(path), encoding="utf-8") as f:
+        fresh = json.load(f)
+    assert fresh["version"] == sc.TAGGED_INDEX_VERSION
+    assert len(fresh["entries"]) == 1
+
+    # Une absence de correspondance ne dépend pas des règles de balises : elle
+    # survit au changement de version.
+    fresh["entries"][str(copy)]["no_match"] = int(time.time())
+    fresh["version"] = 1
+    path.write_text(json.dumps(fresh), encoding="utf-8")
+    kept = sc.TaggedIndex(str(path))
+    assert kept.data[str(copy)]["no_match"] > 0
+
+
+def test_placeholder_genre_counts_as_missing(tmp_path, monkeypatch):
+    """« Inconnu » n'est pas un genre : la copie reste à identifier."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = sorted(out.glob("*.ogg"))[0]
+
+    audio = sc.MutagenFile(str(copy), easy=True)
+    sc.write_fields(audio, {"title": "Titre", "artist": "Artiste",
+                            "album": "Album", "date": "1999",
+                            "genre": "Inconnu"})
+    audio.save()
+
+    assert sc.copy_tag_state(str(copy))[0] is True
+    assert sc.missing_fields({"year": "1999", "genre": "Inconnu"}) == ["genre"]
+
+    audio = sc.MutagenFile(str(copy), easy=True)
+    sc.write_fields(audio, {"genre": "pop"})
+    audio.save()
+    assert sc.copy_tag_state(str(copy))[0] is False
+    assert sc.missing_fields({"year": "1999", "genre": "pop"}) == []
+
+
+def test_no_match_is_remembered_until_it_expires(tmp_path, monkeypatch, capsys):
+    """Une copie sans correspondance n'est réinterrogée qu'après péremption."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "00.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = sorted(out.glob("*.ogg"))[0]
+
+    called = []
+    monkeypatch.setattr(sc, "find_fpcalc", lambda: "fpcalc")
+    monkeypatch.setattr(sc, "fingerprint",
+                        lambda path, dur, fpcalc: called.append(path) or "FP")
+    monkeypatch.setattr(sc, "acoustid_lookup",
+                        lambda fp, dur: {"status": "ok", "results": []})
+    first = _identify(src, out, tmp_path / "id.json", monkeypatch,
+                      "--jobs", "1")
+    assert first["summary"]["no_match"] == 1
+    assert len(called) == 1
+    index = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+    assert index.data[str(copy)]["no_match"] > 0
+    capsys.readouterr()
+
+    # Deuxième passage : ni empreinte ni requête, la copie est mémorisée.
+    monkeypatch.setattr(sc, "find_fpcalc",
+                        lambda: pytest.fail("fpcalc appelé sans rien à faire"))
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "identify", str(src),
+                         "-o", str(out)])
+    sc.main()
+    text = capsys.readouterr().out
+    assert "sans correspondance mémorisée" in text
+    assert len(called) == 1
+
+    # Péremption écoulée : nouvel essai, une seule fois de plus.
+    index.data[str(copy)]["no_match"] = int(time.time()) - sc.NO_MATCH_RETRY_SEC - 1
+    index.dirty = True                   # écriture forcée : on simule un mois
+    index.save()
+    assert sc.no_match_due(index.data[str(copy)]) is True
+    monkeypatch.setattr(sc, "find_fpcalc", lambda: "fpcalc")
+    second = _identify(src, out, tmp_path / "id2.json", monkeypatch,
+                       "--jobs", "1")
+    assert second["summary"]["no_match"] == 1
+    assert len(called) == 2
+
+
+def test_local_genre_prefers_the_album_over_the_artist():
+    """A : le genre d'une autre copie du même album passe avant l'artiste."""
+    entries = {
+        "a.ogg": {"artist": "Artiste", "group_id": "g1", "genre": "jazz"},
+        "b.ogg": {"artist": "Artiste", "group_id": "g2", "genre": "pop"},
+        "c.ogg": {"artist": "Artiste", "group_id": "g2", "genre": "pop"},
+        "x.ogg": {"artist": "Artiste", "group_id": "g1"},
+    }
+    assert sc.local_genre_plan(["x.ogg"], entries) == {"x.ogg": "jazz"}
+
+
+def test_local_genre_needs_two_sources_and_a_majority():
+    """Une seule copie ne fait pas une majorité, et 50/50 ne tranche rien."""
+    assert sc.majority_genre({"rock": 1}) == ""
+    assert sc.majority_genre({"rock": 2}) == "rock"
+    assert sc.majority_genre({"rock": 3, "jazz": 3}) == ""
+    assert sc.majority_genre({"rock": 5, "jazz": 2}) == "rock"
+    entries = {"a.ogg": {"artist": "Solitaire", "genre": "rock"},
+               "x.ogg": {"artist": "Solitaire"}}
+    assert sc.local_genre_plan(["x.ogg"], entries) == {}
+
+
+def test_local_genre_ignores_placeholders_and_unknown_copies():
+    """« Inconnu » ne propage rien, et une copie sans résultat n'invente rien."""
+    entries = {"a.ogg": {"artist": "A", "genre": "Inconnu"},
+               "b.ogg": {"artist": "A", "genre": "unknown"},
+               "x.ogg": {"artist": "A"}}
+    assert sc.local_genre_plan(["x.ogg"], entries) == {}
+    assert sc.local_genre_plan(["absente.ogg"], entries) == {}
+
+
+def test_pick_candidate_prefers_the_source_over_an_identical_duration_cover():
+    """Même empreinte : la reprise à durée exacte ne doit plus gagner."""
+    def rec(artist, title, dur):
+        return {"title": title, "artists": [{"name": artist}], "duration": dur}
+
+    # AcoustID donne des durées en secondes (228.293), pas en millisecondes.
+    root = {"results": [{"score": 0.9904, "recordings": [
+        rec("JAMIE", "Rolling In The Deep (Adele)", 229.0),
+        rec("Amyst", "Rolling in the Deep", 229.0),
+        rec("Adele", "Rolling in the Deep", 228.293)]}]}
+    assert sc.pick_candidate(root, 229)[2] == "JAMIE"        # sans indice
+    hints = {"artist": "Adele", "title": "Rolling in the Deep",
+             "trusted": True}
+    best = sc.pick_candidate(root, 229, hints)
+    assert (best[2], best[3]) == ("Adele", "Rolling in the Deep")
+
+
+def test_identification_hints_need_the_path_to_corroborate_the_source():
+    """Seul un artiste corroboré par le chemin peut contredire un candidat."""
+    hints = sc.identification_hints("",
+                                    "Adele/21/Adele - 01 - Rolling in the Deep.ogg")
+    assert hints["artist"] == "Adele" and hints["album"] == "21"
+    assert hints["trusted"] is True
+    assert sc.dubious_match(hints, "JAMIE") is True
+    assert sc.dubious_match(hints, "Adele") is False
+    assert sc.dubious_match({"artist": "", "trusted": False}, "JAMIE") is False
+    # Compilation : le chemin ne corrobore pas l'artiste du fichier.
+    comp = sc.identification_hints(
+        "", "Various Artists/VA/007 - Kassav' - Zouk.ogg")
+    assert comp["artist"] == "" and comp["trusted"] is False
+    assert sc.dubious_match(comp, "Kassav’") is False
+    # Même nom, apostrophe typographique : ce n'est pas un autre artiste.
+    same = sc.identification_hints("", "Kassav/Album/Kassav - 01 - Zouk.ogg")
+    assert sc.dubious_match(same, "Kassav’") is False
+
+
+def test_identification_hints_ignore_a_genre_folder():
+    """Une arborescence par genre n'est pas un artiste : rien à contredire."""
+    hints = sc.identification_hints("", "Jazz/Blue Train/02 - Moment's Notice.ogg")
+    assert hints["artist"] == ""
+    assert hints["album"] == "Blue Train"
+    assert sc.dubious_match(hints, "John Coltrane") is False
+
+
+def test_manual_tag_lists_group_genres_and_sort_years():
+    records = {"/b.ogg": {"artist": "Zaz", "genre": "", "year": "2010"},
+               "/a.ogg": {"artist": "Zaz", "genre": "Inconnu", "year": ""},
+               "/c.ogg": {"artist": "Adele", "genre": "pop", "year": ""}}
+    by_artist, copies, genres = sc.manual_tag_lists(records)
+    assert sorted(by_artist) == ["Zaz"]          # « pop » n'est pas à compléter
+    assert sorted(by_artist["Zaz"]) == ["/a.ogg", "/b.ogg"]
+    assert copies == ["/a.ogg", "/c.ogg"]        # triés, chemin complet
+    assert genres == {"pop": 1}
+
+
+def test_manual_tag_lists_also_read_the_index(tmp_path):
+    """Une copie sortie du cache (purge) reste proposée par son index."""
+    out = tmp_path / "Musique_ogg"
+    out.mkdir()
+    _wav(out / "kept.ogg", seconds=0.4, rate=44100)
+    _wav(out / "gone.ogg", seconds=0.4, rate=44100)
+    kept = str(out / "kept.ogg")
+    gone = str(out / "gone.ogg")
+    records = {kept: {"artist": "Zaz", "genre": "", "year": "2010"}}
+    index = sc.TaggedIndex(str(tmp_path / "index.json"))
+    index.mark(kept, ["genre"], "Zaz")          # déjà connu par le cache
+    index.mark(gone, ["genre", "year"], "Adele")
+
+    by_artist, copies, _genres = sc.manual_tag_lists(records, index)
+    assert by_artist["Zaz"] == [kept]            # pas de doublon
+    assert by_artist["Adele"] == [gone]
+    assert copies == [gone]
+    # Une copie réécrite depuis (taille/date changées) n'est plus valable.
+    os.utime(gone, (1, 1))
+    by_artist, copies, _genres = sc.manual_tag_lists(records, index)
+    assert "Adele" not in by_artist and copies == []
+
+
+def test_manual_tagging_of_a_cache_purged_copy_keeps_the_index_artist(tmp_path):
+    """Le cache ne dit plus rien : l'artiste relu dans l'index n'est pas perdu."""
+    out = tmp_path / "Musique_ogg"
+    out.mkdir()
+    _wav(out / "a.wav", seconds=0.4, rate=44100)
+    os.rename(str(out / "a.wav"), str(out / "a.ogg"))
+    copy = str(out / "a.ogg")
+    cache = sc.LookupCache(str(tmp_path / "cache.json"))
+    index = sc.TaggedIndex(str(tmp_path / "index.json"))
+    index.mark(copy, ["genre"], "Adele")
+
+    assert sc.tag_copies_manually([copy], "genre", "soul", cache, index) == 1
+    entry = cache.get(copy)
+    assert entry["artist"] == "Adele" and entry["genre"] == "soul"
+    assert entry["pending"] == ["year"]
+
+
+def test_manual_tagging_writes_the_field_and_updates_the_caches(tmp_path,
+                                                                monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "a.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    copy = str(sorted(out.glob("*.ogg"))[0])
+
+    cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    cache.put(copy, {"artist": "Adele", "title": "T", "album": "21",
+                     "year": "", "genre": "", "group_id": ""})
+    cache.save()
+    index = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+
+    assert sc.tag_copies_manually([copy], "genre", "soul", cache, index) == 1
+    assert sc.tag_copies_manually([copy], "year", "2011", cache, index) == 1
+    assert sc.tag_copies_manually([copy], "year", "11", cache, index) == 0
+    assert sc.tag_copies_manually([copy], "genre", "", cache, index) == 0
+    cache.save()
+    index.save()
+
+    audio = sc.MutagenFile(copy, easy=True)
+    assert sc.first_tag_text(audio["genre"]) == "soul"
+    assert sc.first_tag_text(audio["date"]) == "2011"
+    reloaded = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    entry = reloaded.get(copy)
+    assert entry["genre"] == "soul" and entry["year"] == "2011"
+    assert entry["pending"] == []
+
+
+def test_repair_restores_the_source_artist_and_forgets_the_caches(tmp_path,
+                                                                 monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "x.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    rel = "Adele/21/Adele - 01 - Rolling in the Deep.ogg"
+    target = out / rel
+    target.parent.mkdir(parents=True)
+    (out / "x.ogg").rename(target)
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"Adele/21/Adele - 01 - Rolling in the Deep.wav": rel}, f)
+
+    audio = sc.MutagenFile(str(target), easy=True)
+    audio["artist"] = "JAMIE"
+    audio["title"] = "Rolling In The Deep (Adele)"
+    audio["album"] = "SBS K팝 스타 Special No.2"
+    audio.save()
+
+    cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    cache.put(str(target), {"artist": "JAMIE", "genre": ""})
+    cache.save()
+    index = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+    index.mark(str(target), [], "JAMIE")
+    index.save()
+
+    report = tmp_path / "repair.json"
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "repair", str(src),
+                         "-o", str(out), "--report", str(report),
+                         "--dry-run"])
+    sc.main()
+    untouched = sc.MutagenFile(str(target), easy=True)
+    assert sc.first_tag_text(untouched["artist"]) == "JAMIE"   # simulation
+
+    monkeypatch.setattr(sys, "argv",
+                        ["simplyconvert.py", "repair", str(src),
+                         "-o", str(out), "--report", str(report)])
+    sc.main()
+    with open(str(report), encoding="utf-8") as f:
+        data = json.load(f)
+    assert data["summary"]["suspicious"] == 1
+    assert data["summary"]["repaired"] == 1
+
+    fixed = sc.MutagenFile(str(target), easy=True)
+    assert sc.first_tag_text(fixed["artist"]) == "Adele"
+    assert sc.first_tag_text(fixed["album"]) == "21"
+    # L'original n'a pas de titre : celui de la reprise est retiré, pas gardé.
+    assert not sc.first_tag_text(fixed.get("title"))
+    assert sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME)) \
+        .get(str(target)) is None
+    assert sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME)) \
+        .state(str(target)) is None
+
+
+def test_artist_genre_must_dominate_the_votes():
+    """B : un artiste éclectique reste sans genre plutôt que de mal étiqueter."""
+    assert sc.pick_dominant_genre(
+        [{"name": "pop", "count": 9}, {"name": "jazz", "count": 1}], []) == "pop"
+    assert sc.pick_dominant_genre(
+        [{"name": "pop", "count": 3}, {"name": "jazz", "count": 3}], []) == ""
+
+
+def test_artist_genre_is_asked_once_per_artist(tmp_path, monkeypatch):
+    cache = sc.ArtistGenreCache(str(tmp_path / "genres.json"))
+    calls = []
+
+    def fake(url):
+        calls.append(url)
+        if "/artist/?fmt=json" in url:
+            return {"artists": [{"id": "mbid-1", "name": "Claude Nougaro"}]}
+        return {"genres": [{"name": "jazz", "count": 7}], "tags": []}
+
+    monkeypatch.setattr(sc, "http_get_json", fake)
+    assert sc.artist_genre("Claude Nougaro", cache) == "jazz"
+    assert sc.artist_genre("claude nougaro", cache) == "jazz"
+    assert len(calls) == 2               # recherche du mbid + genres, une fois
+
+
+def test_artist_genre_memoizes_an_empty_answer(tmp_path, monkeypatch):
+    """Un artiste sans genre n'est pas redemandé à chaque passage."""
+    cache = sc.ArtistGenreCache(str(tmp_path / "genres.json"))
+    calls = []
+    monkeypatch.setattr(sc, "http_get_json",
+                        lambda url: calls.append(url) or {"genres": [], "tags": []})
+    assert sc.artist_genre("Artiste", cache, "mbid-1") == ""
+    assert sc.artist_genre("Artiste", cache) == ""
+    assert len(calls) == 1
+
+
+def test_artist_genre_does_not_memoize_a_failure(tmp_path, monkeypatch):
+    cache = sc.ArtistGenreCache(str(tmp_path / "genres.json"))
+
+    def boom(url):
+        raise OSError("503 MusicBrainz")
+
+    monkeypatch.setattr(sc, "http_get_json", boom)
+    assert sc.artist_genre("Artiste", cache, "mbid-1") == ""
+    assert cache.get("Artiste") is None
+
+
+def test_special_purpose_genre_counts_as_missing():
+    """Une copie déjà taguée « special purpose artist » reste à compléter."""
+    assert sc.is_unusable_genre("special purpose artist")
+    assert sc.is_unusable_genre("Inconnu")
+    assert not sc.is_unusable_genre("pop")
+    assert sc.missing_fields({"artist": "A", "title": "T", "album": "B",
+                              "year": "1999",
+                              "genre": "special purpose artist"}) == ["genre"]
+
+
+def test_special_purpose_tags_are_not_genres():
+    """MusicBrainz tague « Various Artists » en « special purpose artist »."""
+    tags = [{"name": "special purpose artist", "count": 72},
+            {"name": "special purpose", "count": 12},
+            {"name": "compilation", "count": 9}]
+    assert sc.pick_android_genre([], tags) == ""
+    assert sc.pick_dominant_genre([], tags) == ""
+    # Un vrai genre reste retenu, même à côté de ces étiquettes.
+    mixed = tags + [{"name": "pop", "count": 30}]
+    assert sc.pick_dominant_genre([], mixed) == "pop"
+
+
+def test_artist_genre_reasks_a_cached_non_genre(tmp_path, monkeypatch):
+    """Une entrée de cache déjà polluée ne fige pas le faux genre 90 jours."""
+    cache = sc.ArtistGenreCache(str(tmp_path / "genres.json"))
+    cache.put("Diana Ross", "special purpose artist", "mbid-various")
+    monkeypatch.setattr(sc, "http_get_json",
+                        lambda url: {"genres": [{"name": "soul", "count": 9}],
+                                     "tags": []})
+    assert sc.artist_genre("Diana Ross", cache, "mbid-diana") == "soul"
+    assert cache.get("Diana Ross")["mbid"] == "mbid-diana"
+
+
+def test_artist_genre_asks_the_track_artist_not_various(tmp_path, monkeypatch):
+    """Le MBID du release-group d'une compilation est une entité de maintenance."""
+    cache = sc.ArtistGenreCache(str(tmp_path / "genres.json"))
+
+    def fake(url):
+        if "/artist/?fmt=json" in url:
+            return {"artists": [{"id": "mbid-gloria", "name": "Gloria Gaynor"}]}
+        if "mbid-various" in url:
+            return {"name": "Various Artists", "genres": [],
+                    "tags": [{"name": "special purpose artist", "count": 72},
+                             {"name": "compilation", "count": 9}]}
+        return {"genres": [{"name": "disco", "count": 9}], "tags": []}
+
+    monkeypatch.setattr(sc, "http_get_json", fake)
+    assert sc.artist_genre("Gloria Gaynor", cache, "mbid-various") == "disco"
+    assert cache.get("Gloria Gaynor")["mbid"] == "mbid-gloria"
+
+
+def test_identify_fills_a_missing_genre_from_the_library(tmp_path, monkeypatch,
+                                                         capsys):
+    """A : une copie du même album sait le genre, l'autre le reçoit hors ligne."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for i in range(2):
+        _wav(src / f"{i:02d}.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+
+    copies = sorted(out.glob("*.ogg"))
+    known, missing = str(copies[0]), str(copies[1])
+    for path, title, genre in ((known, "Un", "pop"), (missing, "Deux", "")):
+        audio = sc.MutagenFile(path, easy=True)
+        audio["artist"] = "Artiste"
+        audio["title"] = title
+        audio["album"] = "Album"
+        audio["date"] = "1999"
+        if genre:
+            audio["genre"] = genre
+        audio.save()
+
+    cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    cache.put(known, {"title": "Un", "artist": "Artiste", "album": "Album",
+                      "year": "1999", "genre": "pop", "group_id": "g1",
+                      "pending": []})
+    cache.put(missing, {"title": "Deux", "artist": "Artiste",
+                        "album": "Album", "year": "1999", "genre": "",
+                        "group_id": "g1", "pending": ["genre"]})
+    cache.save()
+
+    index = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+    index.mark(known, [])
+    index.mark(missing, ["genre"], "Artiste")
+    index.save()
+
+    monkeypatch.setattr(sc, "find_fpcalc",
+                        lambda: pytest.fail("aucune empreinte attendue"))
+    monkeypatch.setattr(sc, "http_get_json",
+                        lambda url: pytest.fail(f"réseau interdit : {url}"))
+
+    report = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+    assert report["summary"]["genre_from_library"] == 1
+    audio = sc.MutagenFile(missing, easy=True)
+    assert sc.first_tag_text(audio["genre"]) == "pop"
+    assert "complétée(s) depuis la bibliothèque" in capsys.readouterr().out
+
+
+def test_identify_refuses_a_candidate_contradicting_the_source(tmp_path,
+                                                             monkeypatch):
+    """Un candidat qui n'est pas l'artiste de la source n'écrit rien."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "x.wav", seconds=0.4, rate=44100)
+    _run_compress(src, out, tmp_path / "r.json", monkeypatch)
+    rel = "Adele/21/Adele - 01 - Rolling in the Deep.ogg"
+    target = out / rel
+    target.parent.mkdir(parents=True)
+    (out / "x.ogg").rename(target)
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"Adele/21/Adele - 01 - Rolling in the Deep.wav": rel}, f)
+
+    called = []
+    _stub_identification(monkeypatch, called)     # AcoustID : artiste « Artiste »
+    report = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
+
+    assert report["summary"]["dubious"] == 1
+    assert report["summary"]["tagged"] == 0
+    audio = sc.MutagenFile(str(target), easy=True)
+    assert not sc.first_tag_text(audio.get("artist"))      # rien réécrit
+    cache = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    entry = cache.get(str(target))
+    assert entry["artist"] == "Adele"      # la source, pour le taggage manuel
+    assert entry["pending"] == ["year", "genre"]
 
 
 def test_delta_text_rounds_and_hides_unknown():

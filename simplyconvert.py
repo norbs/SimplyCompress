@@ -131,6 +131,10 @@ def resolve_acoustid_client() -> str:
 
 ACOUSTID_CLIENT = resolve_acoustid_client()
 DURATION_SLACK_SEC = 5           # duration-consistent candidates win
+# Deux candidats à quelques centièmes de score près sont indiscernables pour
+# AcoustID (voir pick_candidate) : c'est la source qui les départage, pas la
+# durée.
+CANDIDATE_SCORE_SLACK = 0.02
 FINGERPRINT_SECONDS = 120        # fpcalc default analysis length
 MB_UA = "SimplyConvert/1.0 (https://github.com/norbs/SimplyPlay)"
 MB_RATE_LIMIT_SEC = 1.1
@@ -162,6 +166,25 @@ LOOKUP_CACHE_NAME = ".simplyconvert_lookup_cache.json"
 # Sans lui, `identify` relisait les balises de TOUTES les copies à chaque
 # passage — 10 340 fichiers, ~7 min sur un disque mécanique.
 TAGGED_INDEX_NAME = ".simplyconvert_tagged.json"
+
+# Version des règles qui ont rempli l'index. Une copie jugée « complète » par
+# une règle plus ancienne doit être relue (le genre « Inconnu » comptait comme
+# rempli avant la version 2) : quand ce numéro change, l'index est ignoré et
+# reconstruit au passage suivant.
+TAGGED_INDEX_VERSION = 2
+
+# Une copie sans correspondance AcoustID n'est pas oubliée pour toujours (la
+# base s'enrichit), mais on ne repaie pas son empreinte ni sa requête à chaque
+# passage : nouvel essai une fois ce délai écoulé.
+NO_MATCH_RETRY_DAYS = 30
+NO_MATCH_RETRY_SEC = NO_MATCH_RETRY_DAYS * 86400
+# Genres manquants : la bibliothèque d'abord (album, puis artiste majoritaire),
+# MusicBrainz ensuite (genre d'artiste). Une réponse vide est mémorisée, sinon
+# un artiste sans genre serait redemandé à chaque passage.
+ARTIST_GENRE_CACHE_NAME = ".simplyconvert_artist_genres.json"
+ARTIST_GENRE_TTL_DAYS = 90
+LOCAL_GENRE_MIN_SOURCES = 2      # une seule copie ne fait pas une majorité
+LOCAL_GENRE_MAJORITY = 0.6       # en dessous : pas de genre plutôt qu'un faux
 # Pochettes récupérées, une par release-group : une bibliothèque entière ne
 # télécharge plus la même image pour chaque copie et à chaque passage.
 COVER_CACHE_NAME = ".simplyconvert_covers"
@@ -632,6 +655,23 @@ class RgCache:
         st = os.stat(src)
         return f"{os.path.realpath(src)}::{st.st_size}::{int(st.st_mtime)}"
 
+    def forget(self, src: str) -> bool:
+        """Oublie les entrées d'un fichier, quel que soit son état passé.
+
+        Une copie retaguée garde un cache périmé (clé taille/mtime) : le
+        retaggage doit pouvoir la faire réidentifier sans attendre la purge
+        des 30 jours.
+        """
+        prefix = os.path.realpath(src) + "::"
+        with self.lock:
+            keys = [key for key in self.data if key.startswith(prefix)]
+            for key in keys:
+                self.data.pop(key, None)
+                self.dropped.add(key)
+            if keys:
+                self.dirty = True
+            return bool(keys)
+
     def get(self, src: str):
         with self.lock:
             return self.data.get(self.key(src))
@@ -705,7 +745,18 @@ class TaggedIndex:
                 raw = json.load(f)
         except (OSError, json.JSONDecodeError):
             raw = {}
-        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict) or raw.get("version") != TAGGED_INDEX_VERSION:
+            # Index d'une règle précédente : ses verdicts « complète » ne
+            # valent plus, il sera réécrit par le passage en cours (dirty).
+            # Une absence de correspondance, elle, ne dépend pas des règles de
+            # balises : elle est conservée (et recoupée par taille/date).
+            entries = (raw.get("entries") if isinstance(raw, dict) else None)
+            self.data = {key: value for key, value
+                         in (entries or {}).items()
+                         if isinstance(value, dict) and value.get("no_match")}
+            self.dirty = True
+            return
+        entries = raw.get("entries")
         if isinstance(entries, dict):
             self.data = entries
 
@@ -724,22 +775,58 @@ class TaggedIndex:
             return None
         return entry
 
-    def mark(self, copy_path: str, pending, artist: str = "") -> None:
+    def entries(self) -> dict:
+        """Entrées encore valables (taille et date identiques), par copie.
+
+        Sert au taggage manuel : une copie dont l'entrée de cache a été purgée
+        (30 jours) reste connue par son index, avec l'artiste et les champs
+        `pending` du dernier passage.
+        """
+        with self.lock:
+            snapshot = dict(self.data)
+        valid: dict = {}
+        for copy_path, entry in snapshot.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                st = os.stat(copy_path)
+            except OSError:
+                continue
+            if (st.st_size != entry.get("size")
+                    or int(st.st_mtime) != entry.get("mtime")):
+                continue
+            valid[copy_path] = entry
+        return valid
+
+    def mark(self, copy_path: str, pending, artist: str = "", *,
+             no_match=None) -> None:
         """Enregistre l'état d'une copie après vérification de ses balises.
 
         `artist` sert à la liste des artistes exclus : la comparer depuis
         l'index évite une lecture de balises par copie et par passage.
+        `no_match` date une absence de correspondance AcoustID : la copie
+        n'est réinterrogée qu'après NO_MATCH_RETRY_DAYS.
         """
         try:
             st = os.stat(copy_path)
         except OSError:
             return
+        entry = {"size": st.st_size, "mtime": int(st.st_mtime),
+                 "pending": [str(field) for field in pending or ()],
+                 "artist": str(artist or ""), "at": int(time.time())}
+        if no_match is not None:
+            entry["no_match"] = int(no_match)
         with self.lock:
-            self.data[copy_path] = {
-                "size": st.st_size, "mtime": int(st.st_mtime),
-                "pending": [str(field) for field in pending or ()],
-                "artist": str(artist or ""), "at": int(time.time())}
+            self.data[copy_path] = entry
             self.dirty = True
+
+    def forget(self, copy_path: str) -> bool:
+        """Retire une copie de l'index : elle sera relue au prochain passage."""
+        with self.lock:
+            removed = self.data.pop(copy_path, None) is not None
+            if removed:
+                self.dirty = True
+            return removed
 
     def save(self) -> None:
         with self.lock:
@@ -751,7 +838,8 @@ class TaggedIndex:
             tmp = self.path + ".tmp"
             try:
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump({"version": 1, "entries": entries}, f)
+                    json.dump({"version": TAGGED_INDEX_VERSION,
+                               "entries": entries}, f)
                 os.replace(tmp, self.path)
             except OSError:
                 return
@@ -774,6 +862,13 @@ class LookupCache(RgCache):
         with self.lock:
             record = self.data.get(self.key(src))
             return record if isinstance(record, dict) else None
+
+    def records(self) -> dict:
+        """Résultats valides par chemin de copie (aucun fichier relu)."""
+        with self.lock:
+            return {key.rsplit("::", 2)[0]: value
+                    for key, value in self.data.items()
+                    if isinstance(value, dict)}
 
     def sweep(self) -> int:
         """Oublie les entrées dont le fichier a disparu ou a changé de
@@ -824,11 +919,16 @@ def first_tag_text(value) -> str:
     return str(value or "").strip()
 
 
-def normalize_artist(name: str) -> str:
-    """Nom comparable : minuscules, sans accents, espaces normalisés."""
-    text = unicodedata.normalize("NFKD", str(name or ""))
+def fold(text: str) -> str:
+    """Texte comparable : minuscules, sans accents, espaces normalisés."""
+    text = unicodedata.normalize("NFKD", str(text or ""))
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     return " ".join(text.casefold().split())
+
+
+def normalize_artist(name: str) -> str:
+    """Nom comparable : minuscules, sans accents, espaces normalisés."""
+    return fold(name)
 
 
 def artist_names(tags) -> list:
@@ -893,7 +993,7 @@ def source_year_genre(src: str) -> tuple:
     year = first_tag_text(read_field(tags, "date") or read_field(tags, "year"))
     year = year[:4] if len(year) >= 4 and year[:4].isdigit() else ""
     genre = first_tag_text(read_field(tags, "genre"))
-    return year, "" if is_placeholder_genre(genre) else genre
+    return year, "" if is_unusable_genre(genre) else genre
 
 
 def tags_up_to_date(tags, desired: dict) -> bool:
@@ -935,15 +1035,31 @@ def cover_matches(path: str, cover: bytes) -> bool:
 
 
 def missing_fields(record: dict) -> list:
-    """Statut par champ : ce que MusicBrainz n'a pas encore fourni."""
+    """Statut par champ : ce que MusicBrainz n'a pas encore fourni.
+
+    Un genre placeholder (« Inconnu », « unknown »…) ne compte pas comme
+    fourni : c'est un champ vide déguisé, et le traiter comme rempli
+    condamnait la copie à ne plus jamais être retentée.
+    """
     return [field for field in META_FIELDS
-            if not str(record.get(field) or "").strip()]
+            if not str(record.get(field) or "").strip()
+            or (field == "genre" and is_unusable_genre(record.get(field)))]
 
 
 def meta_retry_due(record: dict, now=None) -> bool:
     """Une reprise n'est due que lorsque le backoff entre runs est écoulé."""
     current = time.time() if now is None else now
     return float(record.get("meta_next_try") or 0) <= current
+
+
+def no_match_due(record: dict, now=None) -> bool:
+    """Une absence de correspondance mémorisée est-elle périmée ?
+
+    Faux tant que le délai n'est pas écoulé : la copie n'est alors ni
+    empreintée ni interrogée. Vrai (donc nouvel essai) au-delà.
+    """
+    current = time.time() if now is None else now
+    return float(record.get("no_match") or 0) + NO_MATCH_RETRY_SEC <= current
 
 
 def delta_text(delta) -> str:
@@ -2145,9 +2261,113 @@ def acoustid_lookup(fp: str, duration: int) -> dict:
         return {}
 
 
-def pick_candidate(root: dict, duration: int):
-    """Same ranking as TagFetcher.lookupAcoustId: duration-consistent
-    candidates (≤5 s) first, then score, then duration delta."""
+def comparable_name(value: str) -> str:
+    """Nom comparable : plié et réduit aux lettres et chiffres.
+
+    « Kassav’ », « KASSAV' » et « Kassav » désignent le même groupe ; une
+    apostrophe typographique ne doit pas passer pour un autre artiste.
+    """
+    return "".join(ch for ch in fold(value) if ch.isalnum())
+
+
+def identification_hints(src: str, rel_copy: str) -> dict:
+    """Ce que la source affirme d'une copie : artiste, titre, album, confiance.
+
+    L'artiste de la source n'est retenu que s'il est **corroboré** : le nom de
+    fichier le répète et le dossier le porte (« Adele/21/Adele - 01 - … »).
+    Une compilation (« Various Artists/…/007 - Kassav' - … ») ou une
+    arborescence par genre ne dit rien de l'artiste de la piste, et un
+    original mal tagué non plus : dans ces cas `trusted` est faux et la copie
+    ne peut contredire aucun candidat.
+
+    Le titre ne vient que des balises de l'original : les noms de fichiers de
+    la bibliothèque mélangent « Artiste - NN - Titre » et « NN - Titre -
+    Artiste », donc le chemin n'est pas une source de titre fiable. Album : les
+    balises, à défaut le dossier parent.
+    """
+    tag_artist = tag_title = tag_album = ""
+    if src:
+        try:
+            audio = MutagenFile(src, easy=True)
+            tags = audio.tags if audio is not None else None
+        except (MutagenError, OSError):
+            tags = None
+        if tags:
+            tag_artist = first_tag_text(read_field(tags, "artist"))
+            tag_title = first_tag_text(read_field(tags, "title"))
+            tag_album = first_tag_text(read_field(tags, "album"))
+    parts = [part for part in str(rel_copy or "").replace("\\", "/").split("/")
+             if part]
+    path_artist = ""
+    if parts:
+        stem = os.path.splitext(parts[-1])[0]
+        bits = [bit.strip() for bit in stem.split(" - ") if bit.strip()]
+        # Le dossier n'est un artiste que si le nom de fichier l'annonce.
+        if len(parts) >= 2 and len(bits) >= 2 \
+                and comparable_name(bits[0]) == comparable_name(parts[0]):
+            path_artist = parts[0]
+    album = tag_album or (parts[-2] if len(parts) >= 2 else "")
+    artist = tag_artist or path_artist
+    trusted = bool(artist) and bool(path_artist) \
+        and comparable_name(path_artist) == comparable_name(artist) \
+        and fold(artist) not in COMPILATION_ARTISTS
+    return {"artist": artist, "title": tag_title, "album": album,
+            "trusted": trusted}
+
+
+def candidate_agreement(artist: str, title: str, hints: dict) -> int:
+    """Combien des deux indices de la source ce candidat respecte (0 à 2).
+
+    Seul un artiste corroboré (`trusted`) compte : sinon une compilation
+    « Various Artists » ou un original mal tagué écarterait le bon candidat.
+    """
+    score = 0
+    hints = hints or {}
+    wanted_artist = comparable_name(hints.get("artist") or "") \
+        if hints.get("trusted") else ""
+    wanted_title = comparable_name(hints.get("title") or "")
+    if wanted_artist and comparable_name(artist) == wanted_artist:
+        score += 1
+    if wanted_title and comparable_name(title) == wanted_title:
+        score += 1
+    return score
+
+
+# Dossiers qui ne sont pas un artiste : une compilation réunit justement des
+# artistes différents, et ses copies n'ont donc aucune raison de porter le nom
+# du dossier. Les traiter comme une référence ferait réécrire « Procol Harum »
+# en « Various Artists ».
+COMPILATION_ARTISTS = {"various artists", "various", "v.a.", "va",
+                       "compilation", "compilations", "divers",
+                       "divers artistes", "inconnu", "unknown", "mediatheque"}
+
+
+def dubious_match(hints: dict, artist: str) -> bool:
+    """Le candidat contredit-il l'artiste que la source annonce ?
+
+    « Adele/21/Rolling in the Deep » ne doit pas devenir « JAMIE — SBS K팝 스타
+    Special No.2 » : une reprise fidèle partage l'empreinte, et parfois la
+    durée exacte, de l'original. Quand la source donne un artiste et que le
+    candidat en propose un autre, on préfère ne rien écrire. Un dossier de
+    compilation ne dit rien : il n'est jamais une contradiction.
+    """
+    hints = hints or {}
+    if not hints.get("trusted"):
+        return False
+    wanted = comparable_name(hints.get("artist") or "")
+    return bool(wanted) and comparable_name(artist) != wanted
+
+
+def pick_candidate(root: dict, duration: int, hints: dict = None):
+    """Meilleur enregistrement AcoustID, départagé par la source.
+
+    AcoustID rend un **groupe** d'enregistrements pour une empreinte (l'original
+    et ses reprises) qui partagent tous le même score : le tri d'origine
+    (score, puis écart de durée) choisissait donc une reprise tombant à quelques
+    dixièmes de seconde de la copie. Les indices de la source (`hints`)
+    départagent maintenant les candidats à score quasi égal ; la durée ne
+    tranche plus qu'entre candidats également conformes.
+    """
     cands = []
     for result in root.get("results", []):
         score = result.get("score", 0.0)
@@ -2162,10 +2382,17 @@ def pick_candidate(root: dict, duration: int):
             cands.append((score, delta, artist, title, rec))
     if not cands:
         return None
+    hints = hints or {}
+    best_score = max(cand[0] for cand in cands)
 
-    # Exactly TagFetcher.kt: duration-consistent results first, then score,
-    # then duration delta. Release-group type does not affect track matching.
-    cands.sort(key=lambda c: (0 if c[1] <= DURATION_SLACK_SEC else 1, -c[0], c[1]))
+    def rank(cand):
+        score, delta, artist, title, _rec = cand
+        return (0 if delta <= DURATION_SLACK_SEC else 1,
+                0 if score >= best_score - CANDIDATE_SCORE_SLACK else 1,
+                -candidate_agreement(artist, title, hints),
+                -score, delta)
+
+    cands.sort(key=rank)
     return cands[0]
 
 
@@ -2212,23 +2439,30 @@ def fetch_cover(group_id: str, cache_dir: str = ""):
 
 def fetch_group_extras(group_id: str, *, needs_year: bool = True,
                        needs_genre: bool = True) -> tuple:
-    """Année et genre MusicBrainz d'un release-group (("", "") si indispo).
+    """(année, genre, artiste MusicBrainz) d'un release-group.
 
-    Champs indépendants : un 503 ne coûte que ces deux champs, jamais le
-    titre, l'album ni la pochette (qui vient du Cover Art Archive). Seul le
-    groupe est nécessaire, donc une copie déjà identifiée peut les redemander
-    sans nouvelle empreinte ni requête AcoustID.
+    Champs indépendants : un 503 ne coûte que ces champs, jamais le titre,
+    l'album ni la pochette (qui vient du Cover Art Archive). Seul le groupe est
+    nécessaire, donc une copie déjà identifiée peut les redemander sans
+    nouvelle empreinte ni requête AcoustID. `artist-credits` ne coûte aucune
+    requête de plus et donne l'identifiant d'artiste, dont le genre sert quand
+    le release-group n'en a pas.
     """
-    year = genre = ""
-    if not group_id or not (needs_year or needs_genre):
-        return year, genre
+    year = genre = artist_id = ""
+    if not group_id:
+        return year, genre, artist_id
     try:
         # Android requests both genre sources even when only year is missing;
         # keep its MusicBrainz endpoint/query identical.
-        query = "?fmt=json&inc=genres%2Btags"
+        query = "?fmt=json&inc=genres%2Btags%2Bartist-credits"
         extras = http_get_json(
             "https://musicbrainz.org/ws/2/release-group/"
             f"{urllib.parse.quote(group_id, safe='')}{query}")
+        for credit in extras.get("artist-credit") or []:
+            artist_id = str(
+                (credit.get("artist") or {}).get("id") or "").strip()
+            if artist_id:
+                break
         if needs_year:
             extra_date = (extras.get("first-release-date") or "").strip()
             if len(extra_date) >= 4 and extra_date[:4].isdigit():
@@ -2238,7 +2472,7 @@ def fetch_group_extras(group_id: str, *, needs_year: bool = True,
                                        extras.get("tags") or [])
     except (OSError, json.JSONDecodeError) as e:
         log(f"      MusicBrainz extras indisponibles : {e}")
-    return year, genre
+    return year, genre, artist_id
 
 
 def fetch_album_info(
@@ -2250,7 +2484,7 @@ def fetch_album_info(
     need_cover: bool = True,
 ) -> tuple:
     """Return (album, Android-style year, Android-style genre, cover bytes,
-    release-group id).
+    release-group id, MusicBrainz artist id).
 
     Selection and enrichment mirror TagFetcher.kt: choose the earliest dated
     non-secondary AcoustID release group (or earliest group of any type if
@@ -2264,7 +2498,7 @@ def fetch_album_info(
     best = min(pool, key=lambda g: g.get("first-release-date") or "9999") \
         if pool else None
     if best is None:
-        return None, "", "", None, ""
+        return None, "", "", None, "", ""
 
     group_id = (best.get("id") or "").strip()
     album = (best.get("title") or "").strip()
@@ -2274,14 +2508,15 @@ def fetch_album_info(
 
     # AcoustID often omits the date and does not carry genres. Android asks
     # MusicBrainz only for fields missing from the source audio.
-    if group_id and (needs_year or needs_genre):
-        extra_year, extra_genre = fetch_group_extras(
+    artist_id = ""
+    if group_id:
+        extra_year, extra_genre, artist_id = fetch_group_extras(
             group_id, needs_year=needs_year, needs_genre=needs_genre)
         year = extra_year or year
         genre = extra_genre or genre
 
     cover = fetch_cover(group_id, cover_dir) if need_cover else None
-    return album, year, genre, cover, group_id
+    return album, year, genre, cover, group_id, artist_id
 
 
 # Valeurs que les bibliothèques écrivent quand elles ne savent pas : les
@@ -2327,13 +2562,45 @@ def is_placeholder_genre(value: str) -> bool:
     return str(value or "").strip().lower() in PLACEHOLDER_GENRES
 
 
+# Étiquettes MusicBrainz qui décrivent l'entité, pas une musique. « Various
+# Artists » et « [unknown] » sont tagués « special purpose artist » (72 voix
+# contre 9 pour « compilation ») : sans ce filtre, le genre d'artiste de secours
+# recopiait cette étiquette sur les pistes de compilations.
+SPECIAL_PURPOSE_TAGS = {"special purpose", "special purpose artist",
+                        "special purpose artists"}
+
+NON_GENRE_TAGS = SPECIAL_PURPOSE_TAGS | {"various artists", "compilation",
+                                         "compilations", "fixme or cleanup",
+                                         "to be deleted", "deleted artist"}
+
+
+def is_non_genre_tag(value: str) -> bool:
+    """Vrai pour une étiquette de maintenance MusicBrainz, pas un genre."""
+    return str(value or "").strip().lower() in NON_GENRE_TAGS
+
+
+def is_special_purpose_tag(value: str) -> bool:
+    """Vrai pour l'étiquette d'une entité de maintenance (« Various Artists »)."""
+    return str(value or "").strip().lower() in SPECIAL_PURPOSE_TAGS
+
+
+def is_unusable_genre(value: str) -> bool:
+    """Vrai pour une balise genre sans contenu musical.
+
+    Deux cas, mêmes conséquences — la balise ne vaut pas un genre et la copie
+    reste à compléter : le placeholder « Inconnu » et l'étiquette de
+    maintenance « special purpose artist » qu'une compilation a reçue.
+    """
+    return is_placeholder_genre(value) or is_non_genre_tag(value)
+
+
 def pick_android_genre(genres: list[dict], tags: list[dict]) -> str:
     """Match TagFetcher.pickGenre: best curated genre, then clean folksonomy."""
     def best_vote(entries: list[dict]) -> str:
         best_name, best_count = "", None
         for entry in entries:
             name = str(entry.get("name") or "").strip()
-            if not name:
+            if not name or is_non_genre_tag(name):
                 continue
             count = entry.get("count", 0)
             try:
@@ -2362,6 +2629,207 @@ def pick_android_genre(genres: list[dict], tags: list[dict]) -> str:
         usable.append(entry)
     chosen = best_vote(usable)
     return "" if is_placeholder_genre(chosen) else chosen
+
+
+def pick_dominant_genre(genres: list[dict], tags: list[dict],
+                        share: float = LOCAL_GENRE_MAJORITY) -> str:
+    """Genre d'un artiste, retenu seulement s'il domine nettement les votes.
+
+    MusicBrainz vote les genres d'un artiste comme ceux d'un album, mais un
+    artiste éclectique en porte plusieurs : recopier le premier venu donnerait
+    « pop » à un album de jazz. On garde donc `pick_android_genre` (mêmes
+    filtres que côté application) et on exige en plus que le genre retenu
+    représente `share` des votes. En dessous : pas de genre.
+    """
+    chosen = pick_android_genre(genres, tags)
+    if not chosen:
+        return ""
+    votes: dict = {}
+    for entry in (genres or tags):
+        name = str(entry.get("name") or "").strip()
+        if not name or is_non_genre_tag(name):
+            continue
+        try:
+            count = int(entry.get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        votes[name] = votes.get(name, 0) + max(count, 1)
+    total = sum(votes.values())
+    if not total or votes.get(chosen, 0) < share * total:
+        return ""
+    return chosen
+
+
+def majority_genre(votes: dict, minimum: int = LOCAL_GENRE_MIN_SOURCES,
+                   share: float = LOCAL_GENRE_MAJORITY) -> str:
+    """Genre majoritaire d'un album ou d'un artiste, sinon "".
+
+    `votes` compte les copies qui portent chaque genre. Une seule copie source
+    ne fait pas une majorité (`minimum`) et un genre qui ne dépasse pas `share`
+    des copies laisse la place vide : mieux vaut pas de genre qu'un genre faux.
+    """
+    if not votes:
+        return ""
+    total = sum(votes.values())
+    if total < minimum:
+        return ""
+    genre, count = max(votes.items(), key=lambda item: (item[1], item[0]))
+    return genre if count >= share * total else ""
+
+
+def local_genre_plan(paths, entries: dict) -> dict:
+    """Genres déduits de la bibliothèque, sans réseau ni lecture de balises.
+
+    `entries` est la table des résultats d'identification déjà connus (cache) :
+    elle donne, pour chaque copie, son artiste, son album et son genre. On en
+    tire deux votes — le release-group (même album) puis l'artiste — et l'album
+    gagne : une autre copie du même disque sait mieux son genre que la majorité
+    d'une discographie. Renvoie {chemin: genre} pour les seules copies de
+    `paths` qui gagnent un genre.
+    """
+    by_group: dict = {}
+    by_artist: dict = {}
+    for entry in entries.values():
+        if not isinstance(entry, dict):
+            continue
+        genre = str(entry.get("genre") or "").strip()
+        if not genre or is_unusable_genre(genre):
+            continue
+        group = str(entry.get("group_id") or "").strip()
+        if group:
+            by_group.setdefault(group, {}).setdefault(genre, 0)
+            by_group[group][genre] += 1
+        artist = fold(entry.get("artist") or "")
+        if artist:
+            by_artist.setdefault(artist, {}).setdefault(genre, 0)
+            by_artist[artist][genre] += 1
+
+    plan = {}
+    for path in paths:
+        entry = entries.get(path)
+        if not isinstance(entry, dict):
+            # Copie sans résultat d'identification : rien à en déduire, et
+            # fabriquer une entrée ferait mentir le statut de ses champs.
+            continue
+        group = str(entry.get("group_id") or "").strip()
+        # Une seule copie du même album suffit : c'est le même disque, pas une
+        # inférence sur une discographie.
+        genre = majority_genre(by_group.get(group, {}), minimum=1)
+        if not genre:
+            genre = majority_genre(by_artist.get(fold(entry.get("artist") or ""), {}))
+        if genre:
+            plan[path] = genre
+    return plan
+
+
+class ArtistGenreCache(RgCache):
+    """Genre d'artiste MusicBrainz, mémorisé par nom d'artiste (90 jours).
+
+    Clé = nom plié : le cache retient aussi l'identifiant MusicBrainz trouvé,
+    et une copie sans release-group n'a que son artiste à offrir. L'absence de
+    genre est mémorisée (`genre: ""`) : sans elle, l'artiste serait redemandé à
+    chaque passage — exactement le coût que `no_match` vient de supprimer.
+    """
+
+    def __init__(self, path: str):
+        super().__init__(path, max_age_days=ARTIST_GENRE_TTL_DAYS)
+
+    def key(self, artist: str) -> str:
+        return fold(artist)
+
+    def get(self, artist: str):
+        with self.lock:
+            entry = self.data.get(self.key(artist))
+            return entry if isinstance(entry, dict) else None
+
+    def put(self, artist: str, genre: str, mbid: str = "") -> None:
+        key = self.key(artist)
+        if not key:
+            return
+        with self.lock:
+            self.data[key] = {"genre": str(genre or ""),
+                              "mbid": str(mbid or ""),
+                              "at": int(time.time())}
+            self.dirty = True
+
+
+def find_artist_mbid(name: str) -> str:
+    """Identifiant MusicBrainz d'un artiste, d'après son nom exact.
+
+    Repli quand la requête de release-group n'a rien dit (copie sans album
+    connu). La recherche MusicBrainz est floue : on n'accepte que le nom
+    identique une fois plié, sinon « Allison » deviendrait « Allisson » et
+    l'album porterait le genre d'un autre.
+    """
+    wanted = fold(name)
+    if not wanted:
+        return ""
+    try:
+        root = http_get_json(
+            "https://musicbrainz.org/ws/2/artist/?fmt=json&limit=5&query="
+            + urllib.parse.quote(f'artist:"{name}"', safe=""))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    for artist in root.get("artists") or []:
+        if fold(artist.get("name") or "") == wanted:
+            return str(artist.get("id") or "").strip()
+    return ""
+
+
+def artist_genre(artist: str, cache=None, mbid: str = "") -> str:
+    """Genre MusicBrainz d'un artiste, demandé une seule fois par artiste.
+
+    Quand le release-group ne sait rien (1 124 copies de la bibliothèque), le
+    genre de l'artiste est la seule réponse gratuite qui reste. Une réponse
+    vide est mémorisée pour ARTIST_GENRE_TTL_DAYS ; une panne réseau, elle,
+    n'est jamais mémorisée : elle sera retentée au passage suivant.
+    """
+    if not str(artist or "").strip() and not mbid:
+        return ""
+    known = cache.get(artist) if cache is not None else None
+    if known is not None:
+        cached = str(known.get("genre") or "")
+        # Une entrée d'un ancien passage peut porter « special purpose artist » :
+        # la servir 90 jours figerait le faux genre. On la redemande.
+        if not is_unusable_genre(cached):
+            return cached
+    mbid = str(mbid or "").strip() or find_artist_mbid(artist)
+    if not mbid:
+        return ""
+
+    def ask(identifier: str):
+        """(genre retenu, entité de maintenance ?), None si l'hôte a échoué."""
+        try:
+            data = http_get_json(
+                "https://musicbrainz.org/ws/2/artist/"
+                f"{urllib.parse.quote(identifier, safe='')}"
+                "?fmt=json&inc=genres%2Btags")
+        except (OSError, json.JSONDecodeError) as e:
+            log(f"      genre d'artiste indisponible : {e}")
+            return None
+        tags = data.get("tags") or []
+        maintenance = any(is_special_purpose_tag(t.get("name") or "")
+                          for t in tags)
+        return pick_dominant_genre(data.get("genres") or [], tags), maintenance
+
+    answer = ask(mbid)
+    if answer is None:
+        return ""
+    genre, maintenance = answer
+    if not genre and maintenance:
+        # Le MBID vient du release-group : sur une compilation c'est « Various
+        # Artists », dont la seule étiquette est « special purpose artist ». Cet
+        # identifiant ne dit rien de la piste — on redemande son artiste à elle.
+        own = find_artist_mbid(artist)
+        if own and own != mbid:
+            mbid = own
+            answer = ask(own)
+            if answer is None:
+                return ""
+            genre = answer[0]
+    if cache is not None:
+        cache.put(artist, genre, mbid)
+    return genre
 
 
 def set_cover(path: str, data: bytes):
@@ -2466,8 +2934,12 @@ def copy_tag_state(path: str):
                 return True
         return False
 
+    # « Inconnu » n'est pas un genre : la copie reste à identifier, sinon elle
+    # resterait figée sur ce placeholder pour toujours.
+    genre = first_tag_text(read_field(tags, "genre"))
     needs = not (present("title") and present("artist") and present("album")
-                 and present("date", "year") and present("genre"))
+                 and present("date", "year") and genre
+                 and not is_unusable_genre(genre))
     names = artist_names(tags)
     return needs, (names[0] if names else "")
 
@@ -2490,6 +2962,216 @@ def needs_identification(path: str, tagged=None) -> bool:
         if state is not None and not state.get("pending"):
             return False
     return copy_tag_state(path)[0]
+
+
+def manual_tag_lists(records: dict, index=None) -> tuple:
+    """Ce qui manque encore, pour le taggage à la main.
+
+    Lit le cache d'identification et, avec `index`, l'index des copies déjà
+    vérifiées : une copie dont l'entrée de cache a été purgée n'est pas oubliée
+    tant que son index la décrit (aucun fichier relu dans les deux cas).
+    Renvoie ``(artistes sans genre, copies sans année, genres connus)`` :
+    - ``artistes`` : {artiste: [chemins]} des copies dont le genre manque ou
+      n'en est pas un (placeholder, étiquette de maintenance) ;
+    - ``copies`` : chemins des copies sans année, triés ;
+    - ``genres`` : {genre: nombre de copies qui le portent}.
+    """
+    by_artist: dict = {}
+    copies: list = []
+    genres: dict = {}
+    known: set = set()
+    for path, entry in (records or {}).items():
+        known.add(path)
+        if not isinstance(entry, dict):
+            continue
+        genre = str(entry.get("genre") or "").strip()
+        if genre and not is_unusable_genre(genre):
+            genres[genre] = genres.get(genre, 0) + 1
+        else:
+            artist = str(entry.get("artist") or "").strip() or "—"
+            by_artist.setdefault(artist, []).append(path)
+        if not str(entry.get("year") or "").strip():
+            copies.append(path)
+    # L'index garde l'artiste et les champs `pending` de chaque copie vérifiée :
+    # il complète le cache là où celui-ci ne dit plus rien.
+    for path, entry in (index.entries() if index is not None else {}).items():
+        if path in known:
+            continue
+        pending = set(entry.get("pending") or ())
+        artist = str(entry.get("artist") or "").strip() or "—"
+        if "genre" in pending:
+            by_artist.setdefault(artist, []).append(path)
+        if "year" in pending:
+            copies.append(path)
+    copies.sort()
+    return by_artist, copies, genres
+
+
+def valid_year(value: str) -> str:
+    """Année à quatre chiffres, sinon "" (le taggage manuel refuse le reste)."""
+    text = str(value or "").strip()
+    return text if len(text) == 4 and text.isdigit() else ""
+
+
+def tag_copies_manually(paths, field: str, value: str, cache=None,
+                        index=None) -> int:
+    """Écrit un champ choisi à la main (« genre » ou « year ») sur des copies.
+
+    Seules les copies sont modifiées. Le cache d'identification et l'index sont
+    mis à jour pour que le champ ne soit pas redemandé au passage suivant.
+    Renvoie le nombre de copies effectivement écrites.
+    """
+    if field not in {"genre", "year"}:
+        return 0
+    value = str(value or "").strip()
+    if field == "year":
+        value = valid_year(value)
+    if not value:
+        return 0
+    written = 0
+    for path in dict.fromkeys(paths or ()):       # dédoublonné, ordre gardé
+        record = dict(cache.get(path) or {}) if cache is not None else {}
+        if not record and index is not None:
+            # Copie dont le cache a été purgé : son index garde l'artiste, qui
+            # doit rester connu des listes du taggage manuel.
+            artist = str((index.state(path) or {}).get("artist") or "").strip()
+            if artist:
+                record["artist"] = artist
+        try:
+            audio = MutagenFile(path, easy=True)
+            if audio is None:
+                continue
+            write_fields(audio, {"date" if field == "year" else field: value})
+            audio.save()
+            written += 1
+        except (MutagenError, OSError, TypeError, AttributeError):
+            continue
+        record["genre" if field == "genre" else "year"] = value
+        record["pending"] = missing_fields(record)
+        if cache is not None:
+            cache.put(path, record)
+        if index is not None:
+            index.mark(path, record["pending"], record.get("artist") or "")
+    return written
+
+
+def cmd_repair(args) -> dict:
+    """Remet les balises de la source sur les copies mal identifiées.
+
+    AcoustID peut accrocher une reprise à l'empreinte de l'original (même
+    empreinte, durée identique) : ces copies portent alors un autre artiste et
+    un autre album. Ce passage réécrit l'artiste, le titre et l'album **de
+    l'original** (un champ que la source n'a pas est retiré), puis oublie
+    l'entrée de cache et d'index de la copie : `identify` la reprend avec le
+    garde-fou `dubious_match`, qui refuse désormais un autre artiste. Seules
+    les copies sont écrites.
+    """
+    if not args.output:
+        sys.exit("repair : précisez le dossier de sortie avec -o/--output "
+                 "(seules les copies y sont corrigées, jamais les originaux).")
+    t_start = time.monotonic()
+    out_root = os.path.abspath(args.output)
+    src_root = os.path.abspath(getattr(args, "source", "") or "")
+    try:
+        with open(os.path.join(out_root, MANIFEST_NAME), encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        manifest = {}
+    files: list = []
+    sources: dict = {}
+    for rel_src, rel_out in (manifest or {}).items():
+        if not isinstance(rel_out, str):
+            continue
+        copy = os.path.join(out_root, rel_out)
+        if os.path.isfile(copy):
+            files.append(copy)
+            if src_root:
+                sources[copy] = os.path.join(src_root, rel_src)
+    if not files:
+        files = sorted(
+            os.path.join(dirpath, fn)
+            for dirpath, _, fns in os.walk(out_root)
+            for fn in fns
+            if os.path.splitext(fn)[1].lower().lstrip(".") in SUPPORTED_EXTENSIONS)
+    if not files:
+        log("Aucune copie à vérifier dans le dossier de sortie.")
+        return None
+
+    log(f"Vérification de {len(files)} copie(s) : artiste du fichier contre "
+        "artiste de l'original")
+    cache = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
+    index = TaggedIndex(os.path.join(out_root, TAGGED_INDEX_NAME))
+    suspicious: list = []
+    reread = 0
+    for path in files:
+        # L'index retient l'artiste de chaque copie avec sa taille et sa date :
+        # il évite de relire 9 000 fichiers de balises à chaque vérification.
+        # Une copie réécrite (par un autre outil, ou par `repair`) change de
+        # taille ou de date, l'entrée est ignorée et le fichier relu.
+        state = index.state(path)
+        current = str((state or {}).get("artist") or "").strip()
+        if not current:
+            reread += 1
+            try:
+                audio = MutagenFile(path, easy=True)
+                tags = (audio.tags or {}) if audio is not None else {}
+            except (MutagenError, OSError, TypeError, AttributeError):
+                continue
+            current = first_tag_text(read_field(tags, "artist"))
+        if not current:
+            continue
+        hints = identification_hints(sources.get(path, ""),
+                                     os.path.relpath(path, out_root))
+        if dubious_match(hints, current):
+            suspicious.append((path, current, hints))
+
+    if reread:
+        log(f"({reread} copie(s) absente(s) de l'index : balises relues)")
+    if args.dry_run:
+        for path, current, hints in suspicious:
+            log(f"  (dry-run) {os.path.relpath(path, out_root)} : "
+                f"« {current} » → « {hints['artist']} »")
+        repaired = 0
+    else:
+        repaired = 0
+        for path, current, hints in suspicious:
+            try:
+                audio = MutagenFile(path, easy=True)
+                if audio is None:
+                    continue
+                fields = {key: hints.get(key) or ""
+                          for key in ("artist", "title", "album")}
+                write_fields(audio, fields)
+                for key in ("artist", "title", "album"):
+                    if not fields[key]:
+                        drop_field(audio, key)      # celui d'une reprise
+                audio.save()
+                repaired += 1
+            except (MutagenError, OSError, TypeError, AttributeError) as e:
+                log(f"  balises impossibles : {e}")
+                continue
+            cache.forget(path)
+            index.forget(path)
+            log(f"  {os.path.relpath(path, out_root)} : « {current} » → "
+                f"« {hints['artist']} »")
+        cache.save()
+        index.save()
+
+    log(f"\nRepair : {len(suspicious)} copie(s) dont l'artiste contredit "
+        f"l'original"
+        + (" (simulation : rien écrit)" if args.dry_run
+           else f", {repaired} corrigée(s) — relancez `identify` pour "
+                "compléter année/genre"))
+    return {"report": {"version": 1, "command": "repair",
+                       "source": src_root, "output": out_root,
+                       "elapsed_s": round(time.monotonic() - t_start, 1),
+                       "summary": {"checked": len(files),
+                                   "suspicious": len(suspicious),
+                                   "repaired": repaired},
+                       "copies": [{"output": os.path.relpath(path, out_root),
+                                   "was": current,
+                                   "restored": hints["artist"]}
+                                  for path, current, hints in suspicious]}}
 
 
 def cmd_identify(args, compress_result=None):
@@ -2564,12 +3246,16 @@ def cmd_identify(args, compress_result=None):
     # fichier, soit deux parcours disque complets au premier passage.
     index_states: dict = {}
     tag_states: dict = {}
+    copy_artists: dict = {}
     for path in files:
         state = tagged.state(path)
         index_states[path] = state
-        if state is None:
+        if state is not None:
+            copy_artists[path] = state.get("artist") or ""
+        else:
             needs, artist = copy_tag_state(path)
             tag_states[path] = (needs, artist)
+            copy_artists[path] = artist
             if not needs:
                 # Complète : on l'inscrit tout de suite, même si le filtre
                 # des artistes exclus l'écarte ensuite — elle n'écrit jamais
@@ -2587,14 +3273,9 @@ def cmd_identify(args, compress_result=None):
     remaining = []
     for path in files:
         # Artiste connu (index ou lecture unique) : aucune balise relue ici.
-        state = index_states.get(path)
-        if state is not None:
-            known_artist = state.get("artist")
-        else:
-            known_artist = tag_states[path][1]
         ignored_name = ignored_artist(
             path, skip_names, sources.get(os.path.abspath(path), ""),
-            known_artist=known_artist or None)
+            known_artist=copy_artists.get(path) or None)
         if ignored_name:
             ignored[ignored_name] = ignored.get(ignored_name, 0) + 1
         else:
@@ -2613,6 +3294,9 @@ def cmd_identify(args, compress_result=None):
     # coûtait plusieurs minutes à chaque passage.
     pending = []
     index_hits = 0
+    # Copies sans correspondance AcoustID, mémorisées : ni empreinte ni
+    # requête tant que la date de péremption n'est pas atteinte.
+    remembered_no_match = 0
     for path in files:
         state = index_states.get(path)
         if state is not None:
@@ -2620,6 +3304,11 @@ def cmd_identify(args, compress_result=None):
                 # Année/genre que MusicBrainz n'a pas fournis : la copie reste
                 # candidate (pour la reprise), sans relire ses balises.
                 pending.append(path)
+            elif state.get("no_match"):
+                if no_match_due(state):
+                    pending.append(path)        # mémoire périmée : nouvel essai
+                else:
+                    remembered_no_match += 1
             else:
                 index_hits += 1     # déjà complète : rien à ouvrir
             continue
@@ -2627,19 +3316,22 @@ def cmd_identify(args, compress_result=None):
         needs, _artist = tag_states[path]
         if needs:
             pending.append(path)
-    already_tagged = len(files) - len(pending)
+    already_tagged = len(files) - len(pending) - remembered_no_match
     if already_tagged:
         detail = (f" ({index_hits} reconnues par l'index, balises non relues)"
                   if index_hits else "")
         log(f"\n{already_tagged} copie(s) déjà taguée(s) — ignorées, "
             f"aucun téléchargement{detail}")
+    if remembered_no_match:
+        log(f"({remembered_no_match} copie(s) sans correspondance mémorisée(s) "
+            f": empreinte et requête non repayées, nouvel essai dans "
+            f"{NO_MATCH_RETRY_DAYS} jours)")
     if not pending:
         tagged.save()               # index rempli : les prochains passages
         log("Rien à identifier : toutes les copies portent déjà artiste, "
             "titre, album, année et genre.")
         return
 
-    fpcalc = find_fpcalc()
     NET.reset()
     BREAKER.opened.clear()
     lookup_cache = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
@@ -2647,8 +3339,58 @@ def cmd_identify(args, compress_result=None):
     if swept:
         log(f"({swept} entrée(s) de cache orpheline(s) oubliée(s))")
     lookup_cache.save()
+    artist_cache = ArtistGenreCache(
+        os.path.join(out_root, ARTIST_GENRE_CACHE_NAME))
+    if artist_cache.error:
+        log(f"(genres d'artiste : {artist_cache.error})")
+
+    # Genres manquants, étape 1 : la bibliothèque se sert elle-même. Une autre
+    # copie du même album, sinon la majorité de l'artiste — zéro requête, zéro
+    # empreinte, et aucune balise relue pour les copies qui ne gagnent rien.
+    genre_from_library = 0
+    genre_candidates = [
+        path for path in pending
+        if "genre" in ((index_states.get(path) or {}).get("pending") or ())
+        and isinstance(lookup_cache.get(path), dict)]
+    plan = local_genre_plan(genre_candidates, lookup_cache.records())
+    if plan and args.dry_run:
+        log(f"\n{len(plan)} copie(s) dont le genre peut venir de la "
+            "bibliothèque (dry-run : rien n'est écrit)")
+    elif plan:
+        filled = []
+        for path, genre in plan.items():
+            entry = lookup_cache.get(path)
+            if not isinstance(entry, dict):
+                continue
+            old_key = lookup_cache.key(path)
+            try:
+                audio = MutagenFile(path, easy=True)
+                if audio is None:
+                    raise MutagenError("format non géré")
+                if tags_up_to_date(audio.tags, {"genre": genre}):
+                    continue
+                write_fields(audio, {"genre": genre})
+                audio.save()
+            except (MutagenError, OSError, TypeError, AttributeError) as e:
+                log(f"      genre non écrit ({os.path.basename(path)}) : {e}")
+                continue
+            entry["genre"] = genre
+            entry = mark_meta_retry(entry)
+            lookup_cache.put(path, entry, drop_key=old_key)
+            tagged.mark(path, entry.get("pending") or [],
+                        entry.get("artist") or "")
+            filled.append(path)
+        if filled:
+            genre_from_library = len(filled)
+            done = set(filled)
+            pending = [path for path in pending if path not in done]
+            already_tagged += len(filled)
+            lookup_cache.save()
+            log(f"\n{genre_from_library} copie(s) complétée(s) depuis la "
+                "bibliothèque (album ou artiste, aucune requête)")
     t_start = time.monotonic()
-    log(f"\nIdentification de {len(pending)} copie(s) compressée(s)…")
+    if pending:
+        log(f"\nIdentification de {len(pending)} copie(s) compressée(s)…")
 
     # Une reprise demandée explicitement ignore le backoff : sinon le bouton
     # « réessayer » ne ferait rien pendant une heure.
@@ -2659,9 +3401,15 @@ def cmd_identify(args, compress_result=None):
     fresh = [path for path in pending if cached_entries[path] is None]
     if jobs > 1 and fresh:
         log(f"({jobs} empreintes calculées en avance, requêtes une à une)")
+    # fpcalc n'est cherché que s'il y a une empreinte à calculer : un passage
+    # qui ne fait que reprendre des genres connus n'en a pas besoin.
+    fpcalc = find_fpcalc() if fresh else ""
     computed = fingerprints_ahead(fresh, jobs, fpcalc) if fresh else iter(())
 
     ok = no_match = failed = cached_hits = 0
+    dubious = 0                 # candidat contredit par la source, rien écrit
+    genre_from_artist = 0       # genres obtenus auprès de MusicBrainz
+    artist_genres_skipped = 0   # copies restées sans genre après l'étape 2
     # Copies complètes pour nous : seuls des champs que MusicBrainz n'a pas
     # (année, genre) manquent et les balises sont déjà écrites.
     incomplete = 0
@@ -2711,10 +3459,11 @@ def cmd_identify(args, compress_result=None):
                 genre = cached.get("genre") or ""
                 group_id = cached.get("group_id") or ""
                 missing = missing_fields(cached)
+                artist_id = ""
                 if group_id and missing and (force_retry or meta_retry_due(cached)):
                     # Seuls les champs manquants sont redemandés : ni empreinte ni
                     # requête AcoustID, et rien à tenter si l'hôte est coupé.
-                    extra_year, extra_genre = fetch_group_extras(
+                    extra_year, extra_genre, artist_id = fetch_group_extras(
                         group_id, needs_year="year" in missing,
                         needs_genre="genre" in missing)
                     year = year or extra_year
@@ -2723,6 +3472,19 @@ def cmd_identify(args, compress_result=None):
                     if not missing_fields(cached):
                         log("      (année et genre complétés depuis MusicBrainz)")
                     cached = mark_meta_retry(cached)
+                # Genre de secours : hors de la condition ci-dessus (une copie
+                # sans release-group y a droit aussi) et sans attendre le
+                # backoff tant que l'artiste n'a jamais été demandé — sinon les
+                # copies rendues candidates par le pré-passe attendraient 1 h.
+                if not genre and "genre" in missing_fields(cached):
+                    found = artist_genre(artist, artist_cache, artist_id)
+                    if found:
+                        genre = cached["genre"] = found
+                        cached = mark_meta_retry(cached)
+                        genre_from_artist += 1
+                        log(f"      genre d'artiste : {genre}")
+                    else:
+                        artist_genres_skipped += 1
                 entry = cached
                 if (missing_fields(entry)
                         and tags_match_entry(path, entry, tagged)):
@@ -2764,12 +3526,52 @@ def cmd_identify(args, compress_result=None):
                                      "reason": "AcoustID sans réponse "
                                                f"({root.get('status') or 'vide'})"})
                     continue
-                best = pick_candidate(root, dur)
+                hints = identification_hints(
+                    sources.get(os.path.abspath(path), ""), name)
+                best = pick_candidate(root, dur, hints)
                 if not best:
                     log("      aucune correspondance")
+                    # Mémorisée dans l'index : les passages suivants ne la
+                    # réinterrogent qu'après NO_MATCH_RETRY_DAYS.
+                    tagged.mark(path, [], copy_artists.get(path, ""),
+                                no_match=int(time.time()))
                     no_match += 1
                     continue
                 score, delta, artist, title, rec = best
+                if dubious_match(hints, artist):
+                    # Une reprise fidèle partage l'empreinte de l'original :
+                    # écrire son artiste et son album sur la copie d'Adele est
+                    # pire que ne rien écrire. La copie garde les balises de
+                    # son original ; l'année et le genre restent à compléter
+                    # (taggage manuel), et l'empreinte n'est pas repayée avant
+                    # NO_MATCH_RETRY_DAYS.
+                    dubious += 1
+                    log(f"      correspondance douteuse : AcoustID dit « {artist} », "
+                        f"la source dit « {hints['artist']} » — rien réécrit")
+                    entry = {"title": hints.get("title") or title,
+                             "artist": hints["artist"],
+                             "album": hints.get("album") or "",
+                             "year": "", "genre": "", "group_id": ""}
+                    entry["genre"] = artist_genre(entry["artist"], artist_cache)
+                    if entry["genre"]:
+                        genre_from_artist += 1
+                        log(f"      genre d'artiste : {entry['genre']}")
+                        try:
+                            audio = MutagenFile(path, easy=True)
+                            if audio is not None:
+                                write_fields(audio, {"genre": entry["genre"]})
+                                audio.save()
+                        except (MutagenError, OSError, TypeError,
+                                AttributeError) as e:
+                            log(f"      genre non écrit : {e}")
+                    entry["pending"] = missing_fields(entry)
+                    lookup_cache.put(path, entry, drop_key=cache_key)
+                    tagged.mark(path, entry["pending"], entry["artist"],
+                                no_match=int(time.time()))
+                    item = meta_pending_entry(name, entry)
+                    if item:
+                        meta_pending.append(item)
+                    continue
                 # Android only requests MusicBrainz year/genre data when those
                 # fields are missing on the source. Keep existing values when
                 # absent online.
@@ -2780,14 +3582,18 @@ def cmd_identify(args, compress_result=None):
                     current_tags = {}
                 needs_year = not bool(read_field(current_tags, "date")
                                       or read_field(current_tags, "year"))
-                needs_genre = not bool(read_field(current_tags, "genre"))
+                current_genre = first_tag_text(read_field(current_tags, "genre"))
+                # Un genre placeholder vaut un genre absent : MusicBrainz est
+                # donc bien interrogé pour en obtenir un vrai.
+                needs_genre = (not current_genre
+                               or is_unusable_genre(current_genre))
                 # L'original porte souvent l'année et le genre : on les reprend
                 # avant de demander quoi que ce soit à MusicBrainz.
                 src_year, src_genre = source_year_genre(
                     sources.get(os.path.abspath(path), ""))
                 needs_year = needs_year and not src_year
                 needs_genre = needs_genre and not src_genre
-                album, year, genre, cover, group_id = fetch_album_info(
+                album, year, genre, cover, group_id, artist_id = fetch_album_info(
                     rec, needs_year=needs_year, needs_genre=needs_genre,
                     cover_dir=cover_dir,
                     # Une pochette déjà embarquée évite un téléchargement.
@@ -2795,6 +3601,15 @@ def cmd_identify(args, compress_result=None):
                 )
                 year = year or src_year
                 genre = genre or src_genre
+                if not genre:
+                    # Le release-group n'a rien : le genre de l'artiste est la
+                    # dernière réponse gratuite (une requête par artiste).
+                    genre = artist_genre(artist, artist_cache, artist_id)
+                    if genre:
+                        genre_from_artist += 1
+                        log(f"      genre d'artiste : {genre}")
+                    else:
+                        artist_genres_skipped += 1
                 entry = {"title": title, "artist": artist, "album": album,
                          "year": year, "genre": genre, "score": round(score, 4),
                          "delta": delta, "group_id": group_id}
@@ -2820,7 +3635,7 @@ def cmd_identify(args, compress_result=None):
                     changed = True
                 # Un genre placeholder (« Inconnu ») n'est ni recopié ni conservé :
                 # s'il n'y a rien de mieux à écrire, la balise est retirée.
-                if not desired["genre"] and is_placeholder_genre(
+                if not desired["genre"] and is_unusable_genre(
                         first_tag_text(read_field(audio.tags, "genre"))):
                     if drop_field(audio, "genre"):
                         log("      (genre placeholder retiré)")
@@ -2884,6 +3699,7 @@ def cmd_identify(args, compress_result=None):
             continue
     lookup_cache.save()
     tagged.save()
+    artist_cache.save()
     if incomplete:
         log(f"\n{incomplete} copie(s) déjà taguée(s) mais sans année/genre : "
             "ignorée(s) ce passage (listées dans meta_pending du rapport ; "
@@ -2900,6 +3716,15 @@ def cmd_identify(args, compress_result=None):
         summary += f", {already_tagged} déjà tagués ignorés"
     if skipped_artists:
         summary += f", {skipped_artists} ignorés (artiste exclu)"
+    if remembered_no_match:
+        summary += f", {remembered_no_match} sans correspondance mémorisés"
+    if genre_from_library:
+        summary += f", {genre_from_library} genres repris de la bibliothèque"
+    if genre_from_artist:
+        summary += f", {genre_from_artist} genres d'artiste MusicBrainz"
+    if dubious:
+        summary += (f", {dubious} correspondance(s) douteuse(s) "
+                    "(balises de la source conservées)")
     elapsed_id = time.monotonic() - t_start
     log(summary
         + (f" — {elapsed_id:.1f} s" if ok + no_match + failed else ""))
@@ -2914,6 +3739,11 @@ def cmd_identify(args, compress_result=None):
                                    "cached": cached_hits,
                                    "already_tagged": already_tagged,
                                    "skipped_artists": skipped_artists,
+                                   "no_match_cached": remembered_no_match,
+                                   "genre_from_library": genre_from_library,
+                                   "genre_from_artist": genre_from_artist,
+                                   "artist_genres_skipped": artist_genres_skipped,
+                                   "dubious": dubious,
                                    "meta_pending": len(meta_pending)},
                        "failures": failures,
                        "meta_pending": meta_pending,
@@ -2965,6 +3795,14 @@ def main():
     p.add_argument("--delete", action="store_true",
                    help="supprimer réellement (sans ce drapeau : simple liste)")
 
+    p = sub.add_parser("repair", help="remettre les balises de l'original sur "
+                                       "les copies mal identifiées")
+    p.add_argument("source", help="dossier musical d'origine")
+    p.add_argument("-o", "--output", help="dossier de sortie (copies)")
+    p.add_argument("--report", metavar="FICHIER", help="rapport JSON")
+    p.add_argument("--dry-run", action="store_true",
+                   help="lister les copies douteuses sans rien écrire")
+
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
     add_common(p)
     p.add_argument("--jobs", type=int, default=default_identify_jobs(), metavar="N",
@@ -3004,6 +3842,8 @@ def main():
         res = cmd_identify(args) or {}
     elif args.cmd == "prune":
         res = cmd_prune(args) or {}
+    elif args.cmd == "repair":
+        res = cmd_repair(args) or {}
     elif args.cmd == "compressidentify":
         res = cmd_compress(args) or {}
         identified = cmd_identify(args, compress_result=res) or {}

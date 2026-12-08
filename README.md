@@ -54,6 +54,16 @@ bouton les relance comme les autres.
   entrées de manifeste orphelines, affiche la liste dans le journal puis, après
   confirmation, les supprime (`prune` / `--delete`). Annuler ne supprime rien ;
   les originaux ne sont jamais touchés.
+- **TAGGUER MANUELLEMENT** ouvre ce que MusicBrainz n'a pas su compléter : les
+  artistes dont des copies n'ont pas de genre (avec la liste des genres déjà
+  présents dans la bibliothèque, modifiable — un genre nouveau s'écrit à la
+  main) et les copies sans année, avec leur chemin complet, triées. Les listes
+  viennent du cache d'identification **et** de l'index des copies déjà
+  vérifiées : une copie dont l'entrée de cache a été purgée reste proposée (ni
+  fichier relu, ni oubli). Chaque
+  application écrit la balise sur les copies concernées, met à jour le cache
+  d'identification et l'index, et l'année saisie reste dans le champ comme
+  défaut des saisies suivantes. Seules les copies sont modifiées.
 - Le journal est borné à 15 000 lignes, avec un menu (clic droit) pour le
   copier ou l'enregistrer ; une ligne `⏳ fichier · 12 s` indique en permanence
   le fichier en cours, sans ajouter de lignes au journal pendant un long
@@ -83,6 +93,16 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 - `prune` — liste les copies de sortie dont la source a disparu et les entrées
   de manifeste orphelines ; `--delete` les supprime. Sans `--delete`, rien
   n'est modifié. Seul le dossier de sortie est touché, jamais les originaux.
+- `repair` — remet sur chaque copie l'artiste, le titre et l'album de son
+  **original** quand AcoustID avait accroché une reprise (même empreinte,
+  même durée) : `Adele/21/Rolling in the Deep` était devenu « JAMIE — SBS K팝
+  스타 Special No.2 ». Ne corrige que les cas où l'artiste de l'original est
+  corroboré par le chemin (voir ci-dessous) : une compilation n'est jamais
+  réécrite. Un champ que l'original n'a pas (titre d'une reprise, album)
+  est retiré plutôt que conservé. Oublie aussi l'entrée de cache et d'index de
+  la copie, pour qu'un `identify` la reprenne avec le garde-fou. `--dry-run`
+  liste les copies douteuses sans rien écrire ; sinon seules les copies sont
+  modifiées.
 - `compressidentify` — both in one pass
 - `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
   laissé libre à la machine).
@@ -169,7 +189,13 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   les suivants journalisent « N copie(s) déjà taguée(s) — ignorées, aucun
   téléchargement (N reconnues par l'index, balises non relues) ». Mesuré sur
   la bibliothèque réelle (7 951 copies) : remplissage ~5 min une fois, puis
-  plus aucune balise relue.
+  plus aucune balise relue. Une entrée peut aussi porter `no_match` (date de
+  la dernière absence de correspondance) : tant qu'elle n'est pas périmée, la
+  copie n'est ni empreintée ni interrogée. L'index porte aussi un numéro de
+  version : quand les règles changent (le genre « Inconnu » a cessé de compter
+  comme rempli en version 2), les verdicts « complète » d'avant sont ignorés
+  et l'index se reconstruit une fois — les absences de correspondance, elles,
+  sont conservées (elles ne dépendent pas des balises).
 - `--prune` — liste, en fin de passage, les copies de sortie dont la source a
   disparu et les entrées de manifeste orphelines. `--prune --prune-delete`
   les supprime ; sans `--prune-delete` rien n'est touché (`--dry-run` par
@@ -214,6 +240,54 @@ traittées. Un échec réseau passager, lui, remplit `failed` sans
   aucune requête MusicBrainz si la source les fournit.
 - Un genre sans contenu (« Inconnu », « unknown », « ? ») n'est ni recopié ni
   conservé : la balise est retirée quand l'identification n'a rien de mieux.
+  Il **compte comme un genre manquant** (index et `missing_fields` compris) :
+  la copie qui le porte reste candidate, MusicBrainz est interrogé pour un
+  vrai genre, au lieu de la figer à jamais sur « Inconnu ».
+- Une copie **sans correspondance AcoustID** est mémorisée dans l'index avec
+  sa date : les passages suivants ne recalculent ni son empreinte ni sa
+  requête (« N copie(s) sans correspondance mémorisée(s) », `no_match_cached`
+  dans le rapport) pendant `NO_MATCH_RETRY_DAYS` (30 jours), le temps que la
+  base s'enrichisse. Elle redevient candidate ensuite, et un `--retry-report`
+  la redemande tout de suite.
+- Un genre **manquant** est d'abord cherché dans la bibliothèque : le genre
+d'une autre copie du **même album** s'il existe, sinon le genre **majoritaire
+de l'artiste**, à condition qu'au moins deux copies le portent et qu'il
+dépasse 60 % d'entre elles. Aucune requête, et aucune balise relue pour les
+copies qui ne gagnent rien (`genre_from_library` dans le rapport) : les
+1 124 copies sans genre de la bibliothèque de référence en regagnent 57 %
+sans réseau. Ce qui reste est demandé à MusicBrainz **au niveau de
+l'artiste** (`artist/<mbid>?inc=genres+tags`, une fois par artiste ;
+`artist-credits` vient de la requête de release-group déjà faite, donc sans
+requête de plus), retenu seulement s'il domine 60 % des votes — un artiste
+éclectique reste sans genre plutôt que d'étiqueter faux. Les étiquettes de
+maintenance de MusicBrainz (« special purpose artist », « various artists »,
+« compilation »…) ne sont jamais un genre : « Various Artists » en porte
+72 voix, et c'est son MBID que renvoie le release-group d'une compilation.
+Quand l'entité interrogée est de ce type, le genre est redemandé à
+l'**artiste de la piste** (recherche par son nom) ; une copie qui porte déjà
+une de ces étiquettes compte comme sans genre, donc reste à compléter, et une
+entrée de cache qui en porte une est redemandée au lieu d'être servie 90
+jours. Une réponse vide est
+mémorisée 90 jours dans `<sortie>/.simplyconvert_artist_genres.json` : un
+artiste qui n'a rien n'est plus redemandé à chaque passage. Compteurs :
+`genre_from_artist`, `artist_genres_skipped`.
+- AcoustID ne rend pas **un** enregistrement mais un groupe qui partage la
+  même empreinte — l'original et ses reprises — avec le même score. Le tri
+  d'origine (durée cohérente, puis score, puis écart de durée) choisissait
+  donc la reprise tombant à quelques dixièmes de seconde de la copie :
+  « Rolling in the Deep » d'Adele devenait la cover de JAMIE (durée exacte au
+  millième), et « Someone Like You » un tout autre morceau. Les balises et le
+  chemin de l'**original** départagent désormais les candidats à score quasi
+  égal (`CANDIDATE_SCORE_SLACK`) : la durée ne tranche plus qu'entre candidats
+  également conformes. Et si le candidat retenu contredit l'artiste que la
+  source annonce, rien n'est réécrit : la copie garde ses balises, l'empreinte
+  est marquée « sans correspondance » pour 30 jours, et la copie apparaît dans
+  le taggage manuel (`dubious` dans le résumé du rapport). L'artiste de la
+  source ne fait référence que s'il est **corroboré** par le chemin — dossier
+  *et* nom de fichier (`Adele/21/Adele - 01 - …`) : une compilation
+  (« Various Artists/…/007 - Kassav' - … »), une arborescence classée par
+  genre ou un original mal tagué ne contredisent jamais un candidat, et
+  « Kassav’ » reste « KASSAV' » (apostrophes et ponctuation ignorées).
 - Les pochettes sont mises en cache dans `<sortie>/.simplyconvert_covers/`,
   une image par album : la même pochette n'est plus téléchargée pour chaque
   copie ni à chaque passage.

@@ -327,6 +327,10 @@ class ApplyLog:
             if not self.widget.winfo_exists():
                 return
             inserted = False
+            # Suivre la fin seulement si la vue y est déjà : quelqu'un qui a
+            # remonté le journal (molette, ascenseur, sélection) ne doit pas
+            # être ramené en bas à chaque lot de lignes.
+            follow = self.follows_end()
             self.widget.configure(state="normal")
             try:
                 for _ in range(MAX_LINES_PER_PUMP):
@@ -346,11 +350,24 @@ class ApplyLog:
                 # Un seul défilement par lot : see() à chaque ligne rendait la
                 # fenêtre pâteuse dès que le moteur écrivait vite.
                 self._trim()
-                self.widget.see(tk.END)
+                if follow:
+                    self.widget.see(tk.END)
             self.widget.configure(state="disabled")
             self.timer = self.widget.after(120, self.pump)
         except tk.TclError:
             return
+
+    def follows_end(self) -> bool:
+        """La vue est-elle collée à la dernière ligne ?
+
+        `yview()` renvoie la fraction visible : 1.0 en bas. Une vue factice ou
+        une fenêtre déjà fermée ne répond pas — on garde alors l'ancien
+        comportement (suivre la fin).
+        """
+        try:
+            return self.widget.yview()[1] >= 0.999
+        except (tk.TclError, IndexError, TypeError, KeyError):
+            return True
 
     def _trim(self):
         """Oublie les lignes les plus anciennes au-delà de MAX_LOG_LINES."""
@@ -370,6 +387,209 @@ class ApplyLog:
             except tk.TclError:
                 pass
             self.timer = None
+
+
+class ManualTagDialog(tk.Toplevel):
+    """Taggage à la main de ce que MusicBrainz n'a pas su compléter.
+
+    Deux listes, lues dans le cache d'identification puis dans l'index des
+    copies déjà vérifiées (aucun fichier relu) : l'index garde les copies dont
+    l'entrée de cache a été purgée, rien n'est donc oublié.
+    - les artistes dont des copies n'ont pas de genre, avec la liste des
+      genres déjà présents dans la bibliothèque (modifiable, un genre nouveau
+      s'écrit à la main) ;
+    - les copies sans année, avec leur chemin complet. L'année saisie reste
+      dans le champ et devient le défaut des saisies suivantes.
+
+    Seules les copies du dossier de sortie sont écrites.
+    """
+
+    def __init__(self, parent, out_dir: str):
+        super().__init__(parent)
+        import simplyconvert as sc
+        self.sc = sc
+        self.out_dir = out_dir
+        self.cache = sc.LookupCache(os.path.join(out_dir, sc.LOOKUP_CACHE_NAME))
+        self.index = sc.TaggedIndex(os.path.join(out_dir, sc.TAGGED_INDEX_NAME))
+        self.artist_items: list = []
+        self.year_items: list = []
+        self.title("Tagguer manuellement")
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.minsize(720, 520)
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self._build()
+        self.refresh()
+
+    # -- construction ------------------------------------------------------
+
+    def _build(self):
+        pad = {"padx": 10, "pady": 6}
+
+        genre_box = tk.LabelFrame(self, text=" Genre par artiste ", bg=PANEL,
+                                  fg=TEXT, padx=8, pady=8)
+        genre_box.pack(fill="both", expand=True, **pad)
+        self.artist_lbl = tk.Label(genre_box, text="", bg=PANEL, fg=DIM,
+                                   anchor="w")
+        self.artist_lbl.pack(fill="x")
+        self.artist_list = tk.Listbox(genre_box, height=7, bg=BG, fg=TEXT,
+                                      relief="flat", exportselection=False)
+        self.artist_list.pack(fill="both", expand=True)
+        self.artist_list.bind("<<ListboxSelect>>", self._pick_artist)
+        row = tk.Frame(genre_box, bg=PANEL)
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text="Genre", bg=PANEL, fg=DIM).pack(side="left")
+        self.genre_var = tk.StringVar()
+        self.genre_combo = ttk.Combobox(row, textvariable=self.genre_var,
+                                        width=30)
+        self.genre_combo.pack(side="left", padx=6)
+        self.genre_combo.bind("<Return>", self.apply_genre)
+        tk.Button(row, text="Appliquer à l'artiste", command=self.apply_genre,
+                  bg=PANEL, fg=TEXT, relief="flat", padx=10,
+                  cursor="hand2").pack(side="left")
+        self.genre_status = tk.Label(genre_box, text="", bg=PANEL, fg=ACCENT,
+                                     anchor="w")
+        self.genre_status.pack(fill="x", pady=(4, 0))
+
+        year_box = tk.LabelFrame(self, text=" Année par chanson ", bg=PANEL,
+                                 fg=TEXT, padx=8, pady=8)
+        year_box.pack(fill="both", expand=True, **pad)
+        self.year_lbl = tk.Label(year_box, text="", bg=PANEL, fg=DIM,
+                                 anchor="w")
+        self.year_lbl.pack(fill="x")
+        list_row = tk.Frame(year_box, bg=PANEL)
+        list_row.pack(fill="both", expand=True)
+        self.year_list = tk.Listbox(list_row, height=8, bg=BG, fg=TEXT,
+                                    relief="flat", exportselection=False)
+        self.year_list.pack(side="top", fill="both", expand=True)
+        year_scroll = ttk.Scrollbar(list_row, orient="horizontal",
+                                    command=self.year_list.xview)
+        self.year_list.configure(xscrollcommand=year_scroll.set)
+        year_scroll.pack(side="bottom", fill="x")
+        self.year_list.bind("<Double-Button-1>", self.apply_year)
+        row = tk.Frame(year_box, bg=PANEL)
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text="Année", bg=PANEL, fg=DIM).pack(side="left")
+        self.year_var = tk.StringVar()
+        self.year_entry = tk.Entry(row, textvariable=self.year_var, width=6,
+                                   bg=BG, fg=TEXT, insertbackground=TEXT,
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground=DIM)
+        self.year_entry.pack(side="left", padx=6)
+        self.year_entry.bind("<Return>", self.apply_year)
+        tk.Button(row, text="Appliquer", command=self.apply_year, bg=PANEL,
+                  fg=TEXT, relief="flat", padx=10,
+                  cursor="hand2").pack(side="left")
+        self.year_status = tk.Label(year_box, text="", bg=PANEL, fg=ACCENT,
+                                    anchor="w")
+        self.year_status.pack(fill="x", pady=(4, 0))
+
+    # -- données -----------------------------------------------------------
+
+    def refresh(self):
+        """Reconstruit les deux listes (cache d'identification, puis index)."""
+        sc = self.sc
+        records = self.cache.records()
+        by_artist, copies, genres = sc.manual_tag_lists(records, self.index)
+        self.artist_items = sorted(by_artist.items(),
+                                  key=lambda kv: (-len(kv[1]), sc.fold(kv[0])))
+        self.artist_list.delete(0, tk.END)
+        for artist, paths in self.artist_items:
+            suffix = "copie" if len(paths) == 1 else "copies"
+            self.artist_list.insert(tk.END, f"{artist} — {len(paths)} {suffix}")
+        self.artist_lbl.configure(
+            text=f"{len(self.artist_items)} artiste(s) avec des copies sans "
+                 "genre")
+        ranked = sorted(genres.items(), key=lambda kv: (-kv[1], kv[0]))
+        self.genre_combo.configure(values=[g for g, _ in ranked])
+
+        self.year_items = list(copies)
+        self.year_list.delete(0, tk.END)
+        for path in copies:
+            self.year_list.insert(tk.END, path)
+        self.year_lbl.configure(
+            text=f"{len(copies)} copie(s) sans année — double-clic ou Entrée "
+                 "pour appliquer")
+        if not self.artist_items and not self.year_items:
+            self.artist_lbl.configure(
+                text="Rien à compléter : toutes les copies connues ont un "
+                     "genre et une année")
+
+    def _pick_artist(self, _event=None):
+        """Pré-remplit le genre avec celui de l'artiste s'il est connu."""
+        selection = self.artist_list.curselection()
+        if not selection:
+            return
+        artist, paths = self.artist_items[selection[0]]
+        records = self.cache.records()
+        known = {}
+        for path in records:
+            entry = records[path]
+            if str(entry.get("artist") or "").strip() == artist:
+                genre = str(entry.get("genre") or "").strip()
+                if genre and not self.sc.is_unusable_genre(genre):
+                    known[genre] = known.get(genre, 0) + 1
+        if known:
+            self.genre_var.set(max(known, key=lambda g: (known[g], g)))
+
+    # -- écriture ----------------------------------------------------------
+
+    def apply_genre(self, _event=None):
+        sc = self.sc
+        selection = self.artist_list.curselection()
+        if not selection:
+            self.genre_status.configure(text="Choisissez un artiste dans la "
+                                             "liste.")
+            return "break"
+        artist, paths = self.artist_items[selection[0]]
+        genre = self.genre_var.get().strip()
+        if not genre:
+            self.genre_status.configure(text="Écrivez ou choisissez un genre.")
+            return "break"
+        written = sc.tag_copies_manually(paths, "genre", genre, self.cache,
+                                         self.index)
+        self.cache.save()
+        self.index.save()
+        self.genre_status.configure(
+            text=f"{written} copie(s) de {artist} → {genre}"
+                 + ("" if written == len(paths)
+                    else f" ({len(paths) - written} non écrite(s))"))
+        self.refresh()
+        return "break"
+
+    def apply_year(self, event=None):
+        sc = self.sc
+        year = sc.valid_year(self.year_var.get())
+        if not year:
+            self.year_status.configure(text="Année à quatre chiffres attendue "
+                                             "(ex. 1998).")
+            return "break"
+        selection = self.year_list.curselection()
+        if not selection:
+            self.year_status.configure(text="Choisissez une chanson dans la "
+                                             "liste.")
+            return "break"
+        index = selection[0]
+        path = self.year_items[index]
+        written = sc.tag_copies_manually([path], "year", year, self.cache,
+                                         self.index)
+        self.cache.save()
+        self.index.save()
+        self.year_status.configure(
+            text=(f"{os.path.basename(path)} → {year}" if written
+                  else f"{os.path.basename(path)} : année non écrite"))
+        # L'année saisie reste le défaut de la saisie suivante : on la garde
+        # dans le champ et on enchaîne sur la copie suivante.
+        self.year_var.set(year)
+        self.refresh()
+        if self.year_items:
+            following = min(index, len(self.year_items) - 1)
+            self.year_list.selection_clear(0, tk.END)
+            self.year_list.selection_set(following)
+            self.year_list.see(following)
+        self.year_entry.focus_set()
+        self.year_entry.icursor(tk.END)
+        return "break"
 
 
 class App(tk.Tk):
@@ -550,7 +770,16 @@ class App(tk.Tk):
                                    activeforeground=TEXT, relief="flat",
                                    font=("TkDefaultFont", 11), padx=16, pady=6,
                                    cursor="hand2")
-        self.prune_btn.pack(side="left")
+        self.prune_btn.pack(side="left", padx=(0, 8))
+        # Taggage à la main : MusicBrainz ne sait pas tout, et une reprise
+        # n'est pas un genre. Le dialogue liste ce qui manque encore.
+        self.manual_btn = tk.Button(more, text="TAGGUER MANUELLEMENT",
+                                    command=self.manual_tag,
+                                    bg=PANEL, fg=TEXT, activebackground=BG,
+                                    activeforeground=TEXT, relief="flat",
+                                    font=("TkDefaultFont", 11), padx=16, pady=6,
+                                    cursor="hand2")
+        self.manual_btn.pack(side="left")
 
         # ------------------------------------------------------------------
         # Progression + annulation
@@ -603,13 +832,20 @@ class App(tk.Tk):
         self.log_widget.configure(yscrollcommand=scroll.set)
         self.log_widget.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        # Menu du journal : le copier en entier, ou l'enregistrer.
+        # Menu du journal : copier la sélection, le copier en entier, ou
+        # l'enregistrer.
         self.log_menu = tk.Menu(self, tearoff=0, bg=PANEL, fg=TEXT)
+        self.log_menu.add_command(label="Copier",
+                                  command=self.copy_selection)
         self.log_menu.add_command(label="Copier tout le journal",
                                   command=self.copy_log)
         self.log_menu.add_command(label="Enregistrer le journal…",
                                   command=self.save_log)
+        # Échap referme le menu sans rien choisir (certains gestionnaires de
+        # fenêtres ne le font pas d'eux-mêmes).
+        self.log_menu.bind("<Escape>", self._close_log_menu)
         self.log_widget.bind("<Button-3>", self._show_log_menu)
+        self.log_widget.bind("<Escape>", self._close_log_menu)
         self.q = queue.Queue()
         self.pumper = ApplyLog(self.log_widget, self.q,
                                on_line=self._on_log_line,
@@ -764,10 +1000,40 @@ class App(tk.Tk):
                    if removed else "— cache d'identification déjà vide —")
 
     def _show_log_menu(self, event):
+        # « Copier » n'a de sens qu'avec une sélection : grisé sinon.
+        try:
+            self.log_widget.get("sel.first", "sel.last")
+            state = "normal"
+        except tk.TclError:
+            state = "disabled"
+        try:
+            self.log_menu.entryconfigure("Copier", state=state)
+        except tk.TclError:
+            pass
         try:
             self.log_menu.tk_popup(event.x_root, event.y_root)
         finally:
             self.log_menu.grab_release()
+
+    def _close_log_menu(self, event=None):
+        """Échap : referme le menu contextuel du journal."""
+        try:
+            self.log_menu.unpost()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def copy_selection(self):
+        """Copie la sélection du journal dans le presse-papier."""
+        try:
+            text = self.log_widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            return              # rien de sélectionné
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+        except tk.TclError:
+            pass            # fenêtre déjà fermée
 
     def copy_log(self):
         """Copie tout le journal dans le presse-papier."""
@@ -927,6 +1193,19 @@ class App(tk.Tk):
             self.q.put("— aucune métadonnée incomplète à reprendre —")
             return
         self.apply(extra=extra, mode="identify")
+
+    def manual_tag(self):
+        """Ouvre le taggage à la main (genre par artiste, année par copie)."""
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("SimplyConvert",
+                                "Un traitement est déjà en cours.")
+            return
+        out = self.out_var.get().strip()
+        if not out or not os.path.isdir(out):
+            messagebox.showwarning("SimplyConvert",
+                                   "Choisissez un dossier de sortie valide.")
+            return
+        ManualTagDialog(self, out)
 
     def prune_copies(self):
         """Liste les copies sans source, puis les supprime après accord."""
