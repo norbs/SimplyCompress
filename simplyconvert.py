@@ -2431,6 +2431,11 @@ def cmd_identify(args, compress_result=None):
     computed = fingerprints_ahead(fresh, jobs, fpcalc) if fresh else iter(())
 
     ok = no_match = failed = cached_hits = 0
+    # Sous-compteur des échecs : une exception inattendue est un bug (ou un
+    # fichier exotique), pas une panne réseau passagère. La reprise reste la
+    # même (--retry-report relance aussi ces copies) ; le rapport et le GUI
+    # peuvent ainsi dire combien d'échecs ne relèvent pas du réseau.
+    unexpected = 0
     failures: list = []
     meta_pending: list = []
     for i, path in enumerate(pending, 1):
@@ -2600,6 +2605,7 @@ def cmd_identify(args, compress_result=None):
             # eux, ne sont pas des Exception et remontent normalement.
             log(f"      échec inattendu : {type(e).__name__} : {e}")
             failed += 1
+            unexpected += 1
             failures.append({"source": None, "output": name,
                              "stage": "identify",
                              "reason": f"erreur inattendue : "
@@ -2608,6 +2614,8 @@ def cmd_identify(args, compress_result=None):
     lookup_cache.save()
     summary = (f"\nIdentification : {ok} tagués, {no_match} sans correspondance, "
                f"{failed} échecs")
+    if unexpected:
+        summary += f" (dont {unexpected} inattendu(s) : bug probable)"
     if cached_hits:
         summary += f", {cached_hits} depuis le cache"
     if already_tagged:
@@ -2623,7 +2631,9 @@ def cmd_identify(args, compress_result=None):
                        "output": out_root,
                        "elapsed_s": round(elapsed_id, 1),
                        "summary": {"tagged": ok, "no_match": no_match,
-                                   "failed": failed, "cached": cached_hits,
+                                   "failed": failed,
+                                   "unexpected": unexpected,
+                                   "cached": cached_hits,
                                    "already_tagged": already_tagged,
                                    "skipped_artists": skipped_artists,
                                    "meta_pending": len(meta_pending)},

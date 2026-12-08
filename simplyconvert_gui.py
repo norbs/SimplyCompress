@@ -170,6 +170,30 @@ def pending_note(items: list) -> str:
     return f"{prefix} — reprise prévue dans {human_duration(wait)}"
 
 
+def failures_note(count: int, unexpected: int = 0) -> str:
+    """« 4 échec(s) — voir le journal (dont 1 inattendu : bug probable) ».
+
+    `unexpected` sépare les exceptions inattendues du moteur (bug ou fichier
+    exotique) des échecs réseau passagers : les premières ne guériront pas
+    d'un simple « réessayer », qui les relance pourtant comme les autres.
+    """
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        return ""
+    try:
+        unexpected = int(unexpected or 0)
+    except (TypeError, ValueError):
+        unexpected = 0              # rapport ancien ou valeur inattendue
+    if count <= 0:
+        return ""
+    note = f"{count} échec(s) — voir le journal"
+    if unexpected > 0:
+        note += (f" (dont {unexpected} inattendu(s) : bug probable, "
+                 "pas une panne réseau)")
+    return note
+
+
 def heartbeat_text(name: str, elapsed: float, tick: int) -> str:
     """Ligne « en cours » : l'icône alterne à chaque appel (preuve de vie)."""
     icon = "⏳" if tick % 2 else "⌛"
@@ -818,13 +842,25 @@ class App(tk.Tk):
     def _read_meta_pending(self) -> list:
         return self._read_report_list("meta_pending")
 
+    def _read_summary(self) -> dict:
+        """Résumé chiffré du rapport ; dict vide s'il est absent ou illisible."""
+        try:
+            with open(self.report_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return {}
+        summary = data.get("summary") if isinstance(data, dict) else None
+        return summary if isinstance(summary, dict) else {}
+
     def _show_failures(self):
         """Échecs et métadonnées incomplètes, lus dans le rapport du moteur."""
         self._failures = self._read_failures()
         self.meta_pending = self._read_meta_pending()
         notes = []
-        if self._failures:
-            notes.append(f"{len(self._failures)} échec(s) — voir le journal")
+        note = failures_note(len(self._failures),
+                             self._read_summary().get("unexpected") or 0)
+        if note:
+            notes.append(note)
         pending = pending_note(self.meta_pending)
         if pending:
             notes.append(pending)

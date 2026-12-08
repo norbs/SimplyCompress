@@ -36,7 +36,10 @@ dry-run — and an **APPLIQUER** button with a live log, a progress bar and an
 **ANNULER** button. Pendant un traitement : compteur, rythme (s/piste) et
 temps restant estimé, dernier fichier terminé, erreurs colorées dans le
 journal. Après : **OUVRIR LE DOSSIER** pour la sortie, et **RÉESSAYER LES
-ÉCHECS** qui ne relance que les fichiers ratés (via le rapport du moteur).
+ÉCHECS** qui ne relance que les fichiers ratés (via le rapport du moteur) ; le
+panneau d'échecs précise combien d'entre eux sont des erreurs **inattendues**
+(`unexpected` du rapport), donc un bug ou un fichier exotique plutôt qu'une
+panne réseau passagère ; le bouton les relance comme les autres.
 - **PAUSE / REPRENDRE** suspend le moteur et ses `ffmpeg` (groupe de
   processus, POSIX) ; l'annulation réveille le processus avant de l'arrêter.
   Sous Windows, la pause n'est pas disponible et le dit dans le journal.
@@ -116,11 +119,13 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   l'intérieur d'elle (et l'inverse), est refusée ; l'espace disque nécessaire
   est estimé et comparé au libre avant de démarrer.
 - `--report FICHIER` — rapport JSON de fin (résumé, espace gagné, doublons
-  sautés, liste des échecs avec leur raison). Par défaut :
-  `<sortie>/.simplyconvert_report.json`.
+  sautés, liste des échecs avec leur raison). Le compteur `failed` compte tous
+  les échecs ; `unexpected`, à côté, ne compte que les exceptions inattendues
+  de l'identification. Par défaut : `<sortie>/.simplyconvert_report.json`.
 - `--retry-report FICHIER` — ne retraite que ce que le rapport précédent
-  laisse en suspens, au lieu de toute la bibliothèque : les échecs, et les
-  copies aux métadonnées incomplètes (`meta_pending`, année/genre manquants),
+  laisse en suspens, au lieu de toute la bibliothèque : les échecs (y compris
+  les erreurs inattendues), et les copies aux métadonnées incomplètes
+  (`meta_pending`, année/genre manquants),
   retrouvées via le manifeste. `compressidentify --retry-report` redemande
   ainsi le seul tag manquant sans réencoder ni re-sonder le reste. Une reprise
   explicite **ignore le backoff** d'une heure : sans cela le bouton
@@ -158,6 +163,14 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   annoncé, courant derrière un proxy) est traitée comme une panne passagère et
   réessayée ; si les quatre essais échouent, la copie est comptée en échec et
   le passage continue au lieu de s'arrêter sur une trace.
+- Une exception inattendue pendant l'identification d'une copie (bug, format
+  exotique) n'arrête pas le passage : elle est journalisée, listée dans
+  `failures` et comptée à part dans `unexpected`, puis les copies suivantes
+  sont traitées. Un échec réseau passager, lui, remplit `failed` sans
+  `unexpected`. Le compteur ne change pas la reprise : « RÉESSAYER LES ÉCHECS »
+  (`--retry-report`) relance ces copies comme les autres. Il sert à voir, dans
+  le panneau et le rapport, combien d'échecs sont des bugs plutôt que du
+  réseau.
 - Un disjoncteur par hôte coupe MusicBrainz 5 minutes après un cycle de
   reprise entièrement raté : la bibliothèque ne paie pas un backoff par
   morceau et l'identification AcoustID continue. À l'expiration, une seule

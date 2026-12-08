@@ -218,6 +218,18 @@ def test_gui_log_colours_and_last_file():
 
 
 @pytest.mark.skipif(gui is None, reason="tkinter indisponible")
+def test_gui_failures_note_separates_unexpected_errors():
+    # Un échec réseau et un bug du moteur ne se lisent pas pareil : seul le
+    # second est annoncé comme inattendu (un bug, pas une panne réseau).
+    assert gui.failures_note(0, 0) == ""
+    assert gui.failures_note(2, 0) == "2 échec(s) — voir le journal"
+    note = gui.failures_note(3, 1)
+    assert note.startswith("3 échec(s) — voir le journal")
+    assert "1 inattendu(s)" in note and "bug" in note
+    assert gui.failures_note(1, "") == "1 échec(s) — voir le journal"
+
+
+@pytest.mark.skipif(gui is None, reason="tkinter indisponible")
 def test_gui_human_duration():
     assert gui.human_duration(12) == "12 s"
     assert gui.human_duration(260) == "4 min 20 s"
@@ -1161,6 +1173,7 @@ def test_artist_blocklist_skips_identification(tmp_path, monkeypatch):
     assert called == [str(copies[1])]
     assert data["summary"]["skipped_artists"] == 1
     assert data["summary"]["tagged"] == 1
+    assert data["summary"]["unexpected"] == 0      # aucun bug signalé
 
 
 def test_normalize_artist_and_extra_skip_list(tmp_path, monkeypatch):
@@ -1452,6 +1465,7 @@ def test_unexpected_exception_counts_one_failure(tmp_path, monkeypatch):
     # rapport est écrit : rien n'a interrompu le passage.
     assert lookups["n"] == 3
     assert data["summary"]["failed"] == 1
+    assert data["summary"]["unexpected"] == 1
     assert data["summary"]["tagged"] == 2
     assert "ValueError" in data["failures"][0]["reason"]
     assert data["failures"][0]["stage"] == "identify"
