@@ -139,8 +139,14 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   de fin tombe, les noms refusés par Windows (`CON`, `NUL`, `COM1`…) reçoivent
   un `_`, et un nom que le système refuse quand même laisse le fichier sous son
   nom d'origine (aucun `.rvtmp` oublié). Le plan est écrit avant le premier
-  `rename` : `--dry-run` le liste dans `rename_plan.tsv`, et un arrêt se
-  reprend en relançant.
+  `rename` : `--dry-run` le liste dans `rename_plan.tsv`. Chaque fichier
+  renommé s'affiche avec son numéro (`[12/8996] renommage : ancien → nouveau`),
+  donc la barre de progression suit. Un arrêt se reprend en relançant : les
+  renommages en attente sont terminés, le manifeste et les caches passent aux
+  noms déjà pris, puis le reste est renommé. Sans cette remise à jour, les
+  couples déjà renommés sortiraient du manifeste (entrées mortes). Un cache
+  ne garde pas l'ancienne clé en plus de la nouvelle, et le journal de reprise
+  est effacé quand tout le plan est terminé.
 - `compressidentify` — both in one pass
 - `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
   laissé libre à la machine).

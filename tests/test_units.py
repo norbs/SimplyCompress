@@ -2237,11 +2237,17 @@ def test_rename_files_renames_both_trees_and_follows_the_caches(tmp_path):
     index.mark(copy, [], "Adele")
     index.save()
     sc.write_tags_csv(str(out), None, index)
+    lookup = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    lookup.put(copy, {"recording": "x"})
+    lookup.save()
 
     result = sc.cmd_rename_files(_ns(source=str(src), output=str(out),
                                      pattern=sc.DEFAULT_RENAME_PATTERN,
                                      dry_run=False, limit=None))
     assert result["report"]["summary"]["failed"] == 0
+    # La copie Ogg suit son original : le rapport le dit à part.
+    assert result["report"]["summary"]["renamed"] == 3   # wav + lrc + ogg
+    assert result["report"]["summary"]["copies"] == 1
     new_src, new_copy = src / "03-Adele-Hello.wav", out / "03-Adele-Hello.ogg"
     assert new_src.exists() and new_copy.exists()
     assert not (src / "x.wav").exists() and not (out / "y.ogg").exists()
@@ -2254,6 +2260,100 @@ def test_rename_files_renames_both_trees_and_follows_the_caches(tmp_path):
               newline="") as f:
         rows = list(csv.reader(f, delimiter=";"))
     assert rows[1][0] == str(new_copy)
+    # Le cache ne garde pas l'ancienne clé en plus de la nouvelle : sinon il
+    # enflerait à chaque renommage et citerait des fichiers disparus.
+    with open(os.path.join(str(out), sc.LOOKUP_CACHE_NAME),
+              encoding="utf-8") as f:
+        keys = list(json.load(f)["entries"])
+    assert len(keys) == 1
+    assert keys[0].startswith(os.path.realpath(str(new_copy)) + "::")
+
+
+def test_rename_files_resumes_an_interrupted_run(tmp_path, capsys):
+    """Après un arrêt, le manifeste suit les noms déjà pris, le reste est
+    renommé, et le journal numérote les chansons traitées."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    for stem, title, track in (("a", "One", 1), ("b", "Two", 2)):
+        _wav(src / f"{stem}.wav", seconds=0.4, rate=44100)
+        _wav(out / f"{stem}.ogg", seconds=0.4, rate=44100)
+        copy = str(out / f"{stem}.ogg")
+        audio = sc.MutagenFile(copy, easy=True)
+        sc.write_fields(audio, {"artist": "Adele", "title": title})
+        audio.save()
+        audio = sc.MutagenFile(copy)
+        audio.tags.add(TRCK(encoding=3, text=[str(track)]))
+        audio.save()
+    manifest_path = out / sc.MANIFEST_NAME
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump({"a.wav": "a.ogg", "b.wav": "b.ogg"}, f)
+    # Passage interrompu : le couple « a » a déjà pris son nom final, mais le
+    # manifeste et le journal sont restés à l'ancien.
+    os.rename(src / "a.wav", src / "01-Adele-One.wav")
+    os.rename(out / "a.ogg", out / "01-Adele-One.ogg")
+    with open(out / sc.RENAME_JOURNAL, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "plan": [
+            {"old": str(src / "a.wav"), "new": str(src / "01-Adele-One.wav"),
+             "kind": "audio"},
+            {"old": str(out / "a.ogg"), "new": str(out / "01-Adele-One.ogg"),
+             "kind": "audio"}]}, f)
+
+    result = sc.cmd_rename_files(_ns(source=str(src), output=str(out),
+                                     pattern=sc.DEFAULT_RENAME_PATTERN,
+                                     dry_run=False, limit=None))
+    assert result["report"]["summary"]["failed"] == 0
+    with open(manifest_path, encoding="utf-8") as f:
+        assert json.load(f) == {"01-Adele-One.wav": "01-Adele-One.ogg",
+                                "02-Adele-Two.wav": "02-Adele-Two.ogg"}
+    for name in ("01-Adele-One.wav", "01-Adele-One.ogg",
+                 "02-Adele-Two.wav", "02-Adele-Two.ogg"):
+        assert (src / name).exists() or (out / name).exists()
+    assert not (src / "a.wav").exists() and not (out / "b.ogg").exists()
+    assert not (out / sc.RENAME_JOURNAL).exists()
+    log_text = capsys.readouterr().out
+    assert "reprise" in log_text
+    assert "renommage : " in log_text     # numéro de chanson dans la trace
+
+
+def test_rename_files_clears_the_journal_of_a_finished_run(tmp_path, capsys):
+    """Tout est déjà au nouveau nom mais le journal est resté : la reprise
+    remet le manifeste et le cache d'aplomb, puis efface le journal."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "01-Adele-One.wav", seconds=0.4, rate=44100)
+    _wav(out / "01-Adele-One.ogg", seconds=0.4, rate=44100)
+    audio = sc.MutagenFile(str(out / "01-Adele-One.ogg"), easy=True)
+    sc.write_fields(audio, {"artist": "Adele", "title": "One"})
+    audio.save()
+    audio = sc.MutagenFile(str(out / "01-Adele-One.ogg"))
+    audio.tags.add(TRCK(encoding=3, text=["1"]))
+    audio.save()
+    with open(out / sc.MANIFEST_NAME, "w", encoding="utf-8") as f:
+        json.dump({"a.wav": "a.ogg"}, f)
+    lookup = sc.LookupCache(os.path.join(str(out), sc.LOOKUP_CACHE_NAME))
+    lookup.data[os.path.realpath(str(out / "a.ogg")) + "::1::1"] = {}
+    lookup.dirty = True
+    lookup.save()
+    with open(out / sc.RENAME_JOURNAL, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "plan": [
+            {"old": str(out / "a.ogg"),
+             "new": str(out / "01-Adele-One.ogg"), "kind": "audio"},
+            {"old": str(src / "a.wav"),
+             "new": str(src / "01-Adele-One.wav"), "kind": "audio"}]}, f)
+
+    result = sc.cmd_rename_files(_ns(source=str(src), output=str(out),
+                                     pattern=sc.DEFAULT_RENAME_PATTERN,
+                                     dry_run=False, limit=None))
+    assert result["report"]["summary"]["renamed"] == 0
+    with open(out / sc.MANIFEST_NAME, encoding="utf-8") as f:
+        assert json.load(f) == {"01-Adele-One.wav": "01-Adele-One.ogg"}
+    assert not (out / sc.RENAME_JOURNAL).exists()
+    log_text = capsys.readouterr().out
+    assert "journal de reprise effacé" in log_text
 
 
 def test_rename_files_keeps_the_old_name_when_the_new_one_is_refused(

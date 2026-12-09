@@ -901,6 +901,9 @@ class RgCache:
             for key, value in moved:
                 self.data.pop(key, None)
                 self.data[new_prefix + key[len(old_prefix):]] = value
+                # Sans cela, `save()` récupère l'ancienne clé du disque par sa
+                # fusion : le cache garderait deux entrées pour un fichier.
+                self.dropped.add(key)
                 self.dirty = True
             return len(moved)
 
@@ -4564,6 +4567,87 @@ def remap_tags_csv_paths(out_root: str, mapping: dict) -> int:
     return moved
 
 
+def _follow_renames(out_root: str, renames: dict) -> int:
+    """Caches et `tags.csv` suivent des chemins déjà renommés.
+
+    Le manifeste, lui, est écrit par l'appelant. Rend le nombre de lignes de
+    `tags.csv` déplacées.
+    """
+    if not renames:
+        return 0
+    lookup = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
+    rg_cache = RgCache(os.path.join(out_root, RG_CACHE_NAME))
+    index = TaggedIndex(os.path.join(out_root, TAGGED_INDEX_NAME))
+    for old_path, new_path in renames.items():
+        lookup.remap_path(old_path, new_path)
+        rg_cache.remap_path(old_path, new_path)
+        index.remap_path(old_path, new_path)
+    lookup.save()
+    rg_cache.save()
+    index.save()
+    return remap_tags_csv_paths(
+        out_root, {old: new for old, new in renames.items()
+                   if old.startswith(out_root + os.sep)})
+
+
+def _finish_interrupted_renames(src_root: str, out_root: str,
+                                journal_path: str, manifest: dict) -> dict:
+    """Après un arrêt : manifeste et caches suivent les noms déjà pris.
+
+    Un passage interrompu laisse des fichiers au nouveau nom et un manifeste
+    encore à l'ancien. Sans cette remise à jour, ces entrées deviennent
+    mortes (la copie existe, son original n'est plus cité) et la reprise ne
+    retrouve plus le couple.
+    """
+    journal = _load_json(journal_path, {})
+    plan = journal.get("plan") if isinstance(journal.get("plan"), list) else []
+    moves = {}
+    for item in plan:
+        if not isinstance(item, dict) or item.get("kind") != "audio":
+            continue
+        old, new = item.get("old"), item.get("new")
+        if (isinstance(old, str) and isinstance(new, str)
+                and not os.path.exists(old) and os.path.isfile(new)):
+            moves[old] = new
+    if not moves:
+        return manifest
+    new_manifest = {}
+    for rel_src, rel_out in (manifest or {}).items():
+        if not isinstance(rel_out, str):
+            continue
+        src = moves.get(os.path.join(src_root, rel_src),
+                        os.path.join(src_root, rel_src))
+        copy = moves.get(os.path.join(out_root, rel_out),
+                         os.path.join(out_root, rel_out))
+        new_manifest[os.path.relpath(src, src_root)] = \
+            os.path.relpath(copy, out_root)
+    try:
+        write_manifest_atomic(os.path.join(out_root, MANIFEST_NAME),
+                              new_manifest)
+    except OSError as e:
+        log(f"(manifeste non écrit : {e})")
+    moved_rows = _follow_renames(out_root, moves)
+    log(f"Rename : reprise — {len(moves)} fichier(s) du passage interrompu "
+        f"déjà au nouveau nom ; manifeste, caches et "
+        f"{moved_rows} ligne(s) de {TAGS_CSV_NAME} suivis")
+    # Tout le plan est terminé : plus rien n'attend au prochain passage. Le
+    # garder ferait rejouer la reprise à chaque lancement.
+    settled = all(
+        isinstance(item, dict) and isinstance(item.get("old"), str)
+        and isinstance(item.get("new"), str)
+        and not os.path.exists(item["old"])
+        and not os.path.exists(item["old"] + RENAME_TMP_SUFFIX)
+        and os.path.exists(item["new"])
+        for item in plan)
+    if plan and settled:
+        try:
+            os.remove(journal_path)
+            log("Rename : journal de reprise effacé (passage terminé)")
+        except OSError:
+            pass
+    return new_manifest
+
+
 def resume_rename_journal(path: str) -> int:
     """Termine les renommages d'un plan interrompu (`.rvtmp` → nom final)."""
     journal = _load_json(path, {})
@@ -4630,9 +4714,13 @@ def cmd_rename_files(args) -> dict:
                  + ", ".join(RENAME_FIELDS))
     t_start = time.monotonic()
     journal_path = os.path.join(out_root, RENAME_JOURNAL)
+    manifest = _load_json(os.path.join(out_root, MANIFEST_NAME), {})
     if not getattr(args, "dry_run", False):
         resume_rename_journal(journal_path)
-    manifest = _load_json(os.path.join(out_root, MANIFEST_NAME), {})
+        # Un arrêt peut laisser des fichiers au nouveau nom et un manifeste
+        # à l'ancien : remise d'aplomb avant de recalculer les couples.
+        manifest = _finish_interrupted_renames(src_root, out_root,
+                                               journal_path, manifest)
     pairs = _source_pair_list(src_root, out_root, manifest)
     if getattr(args, "limit", None):
         pairs = pairs[:int(args.limit)]
@@ -4756,7 +4844,18 @@ def cmd_rename_files(args) -> dict:
                              "reason": str(e)})
     # Phase 2 : vers le nom définitif.
     renamed = 0
-    for item in plan:
+    # Compté à part : l'original et sa copie (`y.ogg`) prennent le même nom,
+    # et le journal doit pouvoir le montrer.
+    renamed_copies = 0
+    total_items = len(plan)
+    step_item = max(1, total_items // 200)
+    for index, item in enumerate(plan, 1):
+        if index % step_item == 0 or index == total_items:
+            root = (out_root if item["old"].startswith(out_root + os.sep)
+                    else src_root)
+            log(f"  [{index}/{total_items}] renommage : "
+                f"{os.path.relpath(item['old'], root)} → "
+                f"{os.path.basename(item['new'])}")
         tmp = item["old"] + RENAME_TMP_SUFFIX
         if not os.path.exists(tmp):
             continue
@@ -4774,6 +4873,8 @@ def cmd_rename_files(args) -> dict:
                 pass
             continue
         renamed += 1
+        if item["old"].startswith(out_root + os.sep):
+            renamed_copies += 1
         if item["kind"] == "sidecar" and item["old"].endswith(".cue"):
             _cue_rewrite(item["new"], item["cue"], item["cue_new"])
 
@@ -4795,32 +4896,23 @@ def cmd_rename_files(args) -> dict:
                               new_manifest)
     except OSError as e:
         log(f"(manifeste non écrit : {e})")
-    lookup = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
-    rg_cache = RgCache(os.path.join(out_root, RG_CACHE_NAME))
-    index = TaggedIndex(os.path.join(out_root, TAGGED_INDEX_NAME))
-    for old_path, new_path in renames.items():
-        lookup.remap_path(old_path, new_path)
-        rg_cache.remap_path(old_path, new_path)
-        index.remap_path(old_path, new_path)
-    lookup.save()
-    rg_cache.save()
-    index.save()
-    moved_rows = remap_tags_csv_paths(
-        out_root, {old: new for old, new in renames.items()
-                   if old.startswith(out_root + os.sep)})
+    moved_rows = _follow_renames(out_root, renames)
     if not failures:
         try:
             os.remove(journal_path)
         except OSError:
             pass
-    log(f"\nRename : {renamed} fichier(s) renommé(s), {len(failures)} échec(s), "
+    log(f"\nRename : {renamed} fichier(s) renommé(s) "
+        f"({renamed - renamed_copies} original(aux) et annexes, "
+        f"{renamed_copies} copie(s)), {len(failures)} échec(s), "
         f"{moved_rows} ligne(s) de {TAGS_CSV_NAME} suivie(s)"
         + ("" if not failures else f" — reprise : relancer la commande"))
     return {"report": {"version": 1, "command": "rename-files",
                        "source": src_root, "output": out_root,
                        "elapsed_s": round(time.monotonic() - t_start, 1),
-                       "summary": {"pairs": len(pairs), "planned": len(plan),
+                                                          "summary": {"pairs": len(pairs), "planned": len(plan),
                                    "renamed": renamed,
+                                   "copies": renamed_copies,
                                    "skipped": skipped,
                                    "csv_rows": moved_rows,
                                    "failed": len(failures)},
