@@ -1163,6 +1163,19 @@ def test_gui_prune_helpers_and_metadata_retry_args(tmp_path, monkeypatch):
     assert "--dry-run" in tag_cmd
     assert "--bitrate" not in tag_cmd
     assert "--dry-run" not in gui.tag_sources_command("s", "o")
+    # Le bouton RENOMMER LES FICHIERS transmet le gabarit modifié dans la
+    # fenêtre, et refuse un champ inconnu avant de lancer le moteur.
+    assert gui.DEFAULT_RENAME_PATTERN == sc.DEFAULT_RENAME_PATTERN
+    ren = gui.rename_files_command("s", "o", "r.json", "{artist} - {title}")
+    assert ren[3] == "rename-files"
+    assert ren[ren.index("--pattern") + 1] == "{artist} - {title}"
+    assert "--dry-run" not in ren
+    assert "--dry-run" in gui.rename_files_command("s", "o", "", "{title}",
+                                                   dry_run=True)
+    assert "--pattern" not in gui.rename_files_command("s", "o")
+    assert gui.rename_pattern_error("{track:02d}-{artist}-{title}") == ""
+    assert "track" in gui.rename_pattern_error("{nope}")
+    assert gui.rename_pattern_error("  ") == "Le gabarit est vide."
 
     assert gui.metadata_retry_args("r.json", []) == []
     assert gui.metadata_retry_args("r.json", [{"output": "x.ogg"}]) == \
@@ -1545,32 +1558,35 @@ def test_annexe_files_are_recopied_only_when_stale(tmp_path, monkeypatch,
     cover = src / "cover.jpg"
     cover.write_bytes(b"x" * 4000)
     (src / "notes.txt").write_text("livret", encoding="utf-8")
+    (src / "paroles.lrc").write_text("[00:01.00] mots", encoding="utf-8")
     report = tmp_path / "rapport.json"
 
     _run_compress(src, out, report, monkeypatch)
     assert (out / "cover.jpg").read_bytes() == b"x" * 4000
     assert (out / "notes.txt").read_text(encoding="utf-8") == "livret"
+    assert (out / "paroles.lrc").read_text(encoding="utf-8") == "[00:01.00] mots"
     text = capsys.readouterr().out
     # La phase est annoncée et ses fichiers partagent le compteur de progression
     # de l'encodage : elle ne ressemble plus à un gel muet.
     assert "1 fichier(s) audio à traiter" in text
-    assert "2 fichier(s) annexe(s)" in text
-    assert "[1/3] conversion" in text
-    assert "[2/3] annexe : cover.jpg" in text
-    assert "[3/3] annexe : notes.txt" in text
+    assert "3 fichier(s) annexe(s)" in text
+    assert "[1/4] conversion" in text
+    assert "[2/4] annexe : cover.jpg" in text
+    assert "[3/4] annexe : notes.txt" in text
+    assert "[4/4] annexe : paroles.lrc" in text
 
     stamp = (out / "cover.jpg").stat().st_mtime_ns
     _run_compress(src, out, report, monkeypatch)
     assert (out / "cover.jpg").stat().st_mtime_ns == stamp      # rien réécrit
     text = capsys.readouterr().out
-    assert "2 annexe(s) déjà à jour" in text
+    assert "3 annexe(s) déjà à jour" in text
     assert "annexe : cover.jpg" not in text
 
     cover.write_bytes(b"y" * 8000)                # source modifiée
     _run_compress(src, out, report, monkeypatch)
     text = capsys.readouterr().out
     assert (out / "cover.jpg").read_bytes() == b"y" * 8000
-    assert "1 recopié(s), 1 déjà à jour" in text
+    assert "1 recopié(s), 2 déjà à jour" in text
 
 
 def test_annexe_is_current_rules(tmp_path):
@@ -2177,6 +2193,23 @@ def test_rename_stem_cleans_the_name_and_refuses_an_empty_one():
                            "{artist}-{title}") == ""
     assert sc.rename_stem({"artist": "A", "title": "T", "tracknumber": "12"},
                            "{track}-{artist}-{title}") == "12-A-T"
+    # Caractères interdits sur Linux, macOS ou Windows, sauts de ligne et
+    # points/espaces de fin : un nom utilisable partout.
+    assert sc.rename_stem({"artist": 'A<B>C:D"E', "title": "F/G\\H|I?J*K"},
+                           "{artist}-{title}") == "A_B_C_D_E-F_G_H_I_J_K"
+    assert sc.rename_stem({"artist": "A\nB", "title": "C\tD"},
+                           "{artist}-{title}") == "AB-CD"
+    assert sc.rename_stem({"artist": "A.", "title": "B "},
+                           "{artist}-{title}") == "A-B"
+    # Noms réservés par Windows : un `_` les rend utilisables.
+    assert sc.rename_stem({"artist": "x", "title": "CON"},
+                           "{title}") == "CON_"
+    assert sc.rename_stem({"artist": "x", "title": "com1"},
+                           "{title}") == "com1_"
+    assert sc.rename_stem({"artist": "x", "title": "NUL"},
+                           "{title}") == "NUL_"
+    assert sc.rename_stem({"artist": "x", "title": "CONSOLE"},
+                           "{title}") == "CONSOLE"
 
 
 def test_rename_files_renames_both_trees_and_follows_the_caches(tmp_path):
@@ -2221,6 +2254,42 @@ def test_rename_files_renames_both_trees_and_follows_the_caches(tmp_path):
               newline="") as f:
         rows = list(csv.reader(f, delimiter=";"))
     assert rows[1][0] == str(new_copy)
+
+
+def test_rename_files_keeps_the_old_name_when_the_new_one_is_refused(
+        tmp_path, monkeypatch):
+    """Un nom refusé par le système ne laisse pas de `.rvtmp` derrière lui."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "x.wav", seconds=0.4, rate=44100)
+    _wav(out / "y.ogg", seconds=0.4, rate=44100)
+    audio = sc.MutagenFile(str(out / "y.ogg"), easy=True)
+    sc.write_fields(audio, {"artist": "Adele", "title": "Hello"})
+    audio.save()
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"x.wav": "y.ogg"}, f)
+
+    real_rename = os.rename
+
+    def refuse(src_path, dst, *a, **kw):
+        # Le nouveau nom est refusé, comme un « : » ou un CON.flac le serait.
+        if os.path.basename(str(dst)).startswith("00-Adele"):
+            raise OSError(22, "Invalid argument")
+        return real_rename(src_path, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "rename", refuse)
+    result = sc.cmd_rename_files(_ns(source=str(src), output=str(out),
+                                     pattern=sc.DEFAULT_RENAME_PATTERN,
+                                     dry_run=False, limit=None))
+    # L'original et sa copie sont refusés : deux échecs, aucun fichier perdu.
+    assert result["report"]["summary"]["failed"] == 2
+    assert result["report"]["summary"]["renamed"] == 0
+    assert (src / "x.wav").exists() and (out / "y.ogg").exists()
+    assert not list(src.glob("*" + sc.RENAME_TMP_SUFFIX))
+    assert not list(out.glob("*" + sc.RENAME_TMP_SUFFIX))
 
 
 def test_rename_files_dry_run_plans_without_moving(tmp_path):

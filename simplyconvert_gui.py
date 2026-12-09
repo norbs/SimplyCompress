@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(APP_DIR, "simplyconvert.py")
@@ -32,6 +32,10 @@ SCRIPT = os.path.join(APP_DIR, "simplyconvert.py")
 # le bouton Parcourir). expanduser garde le même chemin sur macOS/Windows.
 DEFAULT_SRC = os.path.expanduser("~/Musique")
 DEFAULT_OUT = os.path.expanduser("~/Musique_ogg")
+
+# Gabarit de renommage proposé au premier lancement : la même valeur que
+# DEFAULT_RENAME_PATTERN du moteur (un test le vérifie).
+DEFAULT_RENAME_PATTERN = "{track:02d}-{artist}-{title}"
 
 MODE_CHOICES = ["compressidentify", "compress", "identify"]
 BITRATE_CHOICES = [128, 160, 180, 256]
@@ -105,6 +109,41 @@ def tag_sources_command(src: str, out: str, report: str = "",
     if dry_run:
         cmd.append("--dry-run")
     return cmd
+
+
+def rename_files_command(src: str, out: str, report: str = "",
+                         pattern: str = "", dry_run: bool = False) -> list:
+    """Commande de renommage des originaux et de leurs copies (`rename-files`).
+
+    `pattern` est le gabarit montré dans la fenêtre (champs `track`, `disc`,
+    `artist`, `title`, `album`, `year`) ; vide, le moteur reprend son défaut.
+    """
+    cmd = [sys.executable, "-u", SCRIPT, "rename-files", src, "-o", out]
+    if report:
+        cmd += ["--report", report]
+    if pattern:
+        cmd += ["--pattern", pattern]
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd
+
+
+def rename_pattern_error(pattern: str) -> str:
+    """Message d'erreur d'un gabarit de nom, ou "" s'il est utilisable.
+
+    Le contrôle est le même que celui du moteur : un champ inconnu est refusé
+    avant de lancer quoi que ce soit.
+    """
+    from simplyconvert import RENAME_FIELDS
+    if not (pattern or "").strip():
+        return "Le gabarit est vide."
+    try:
+        pattern.format(track=0, disc=0, artist="a", title="t", album="",
+                       year="")
+    except (KeyError, IndexError, ValueError) as e:
+        return (f"Gabarit invalide ({e}).\n\nChamps possibles : "
+                + ", ".join(RENAME_FIELDS))
+    return ""
 
 
 def run_prune(src: str, out: str, report: str = "", delete: bool = False):
@@ -624,6 +663,10 @@ class App(tk.Tk):
         self.paused = False
         self.cpu = os.cpu_count() or 1
         self.saved = resume_settings(load_settings())
+        # Gabarit de renommage montré dans le dialogue RENOMMER LES FICHIERS :
+        # celui de la dernière fois, sinon le défaut du moteur.
+        self.rename_pattern = (str(self.saved.get("rename_pattern") or "").strip()
+                               or DEFAULT_RENAME_PATTERN)
         # Rapport du dernier traitement (relu pour le panneau d'échecs) et
         # instants de départ pour l'ETA.
         self.report_path = default_report_path()
@@ -771,9 +814,11 @@ class App(tk.Tk):
         self.cache_btn.pack(side="left", padx=(8, 0))
 
         # Deuxième rangée : reprise des seules métadonnées manquantes (aucun
-        # réencodage) et nettoyage des copies dont la source a disparu.
+        # réencodage), taggage manuel et nettoyage des copies dont la source a
+        # disparu. Trois boutons (638 px au total) : ils tiennent dans la
+        # largeur minimale de la fenêtre (680 px).
         more = tk.Frame(frm, bg=BG)
-        more.pack(pady=(0, 8))
+        more.pack(pady=(0, 4))
         self.meta_btn = tk.Button(more, text="RÉESSAYER LES MÉTADONNÉES",
                                   command=self.retry_metadata,
                                   bg=PANEL, fg=TEXT, activebackground=BG,
@@ -781,13 +826,6 @@ class App(tk.Tk):
                                   font=("TkDefaultFont", 11), padx=16, pady=6,
                                   state="disabled")
         self.meta_btn.pack(side="left", padx=(0, 8))
-        self.prune_btn = tk.Button(more, text="NETTOYER",
-                                   command=self.prune_copies,
-                                   bg=PANEL, fg=TEXT, activebackground=BG,
-                                   activeforeground=TEXT, relief="flat",
-                                   font=("TkDefaultFont", 11), padx=16, pady=6,
-                                   cursor="hand2")
-        self.prune_btn.pack(side="left", padx=(0, 8))
         # Taggage à la main : MusicBrainz ne sait pas tout, et une reprise
         # n'est pas un genre. Le dialogue liste ce qui manque encore.
         self.manual_btn = tk.Button(more, text="TAGGUER MANUELLEMENT",
@@ -797,16 +835,40 @@ class App(tk.Tk):
                                     font=("TkDefaultFont", 11), padx=16, pady=6,
                                     cursor="hand2")
         self.manual_btn.pack(side="left", padx=(0, 8))
+        # Nettoyage en dernier : c'est la seule action de cette rangée qui
+        # supprime quelque chose (les copies sans source).
+        self.prune_btn = tk.Button(more, text="NETTOYER",
+                                   command=self.prune_copies,
+                                   bg=PANEL, fg=TEXT, activebackground=BG,
+                                   activeforeground=TEXT, relief="flat",
+                                   font=("TkDefaultFont", 11), padx=16, pady=6,
+                                   cursor="hand2")
+        self.prune_btn.pack(side="left")
+        # Troisième rangée : les deux actions qui écrivent dans le dossier
+        # SOURCE (tag-sources, rename-files). Côte à côte avec les trois
+        # précédentes, elles demandaient 1 108 px : la rangée unique débordait
+        # la largeur minimale de la fenêtre et coupait les derniers boutons.
+        more2 = tk.Frame(frm, bg=BG)
+        more2.pack(pady=(0, 8))
         # Taggage des ORIGINAUX : recopie sur eux les balises que leur copie
         # porte en plus. C'est la seule action qui écrit dans la bibliothèque
         # source, donc elle demande confirmation avant de lancer.
-        self.tag_src_btn = tk.Button(more, text="TAGGUER LES ORIGINAUX",
+        self.tag_src_btn = tk.Button(more2, text="TAGGUER LES ORIGINAUX",
                                      command=self.tag_sources,
                                      bg=PANEL, fg=TEXT, activebackground=BG,
                                      activeforeground=TEXT, relief="flat",
                                      font=("TkDefaultFont", 11), padx=16, pady=6,
                                      cursor="hand2")
-        self.tag_src_btn.pack(side="left")
+        self.tag_src_btn.pack(side="left", padx=(0, 8))
+        # Renommage : le gabarit est montré dans un champ modifiable avant
+        # le lancement, parce qu'il décide du nom de chaque original.
+        self.rename_btn = tk.Button(more2, text="RENOMMER LES FICHIERS",
+                                    command=self.rename_files,
+                                    bg=PANEL, fg=TEXT, activebackground=BG,
+                                    activeforeground=TEXT, relief="flat",
+                                    font=("TkDefaultFont", 11), padx=16, pady=6,
+                                    cursor="hand2")
+        self.rename_btn.pack(side="left")
 
         # ------------------------------------------------------------------
         # Progression + annulation
@@ -956,6 +1018,7 @@ class App(tk.Tk):
             "fast": bool(self.fast_var.get()),
             "dry_run": bool(self.dry_var.get()),
             "jobs": self._clamped_jobs(),
+            "rename_pattern": self.rename_pattern,
         }
 
     def _clamped_jobs(self) -> int:
@@ -1271,6 +1334,59 @@ class App(tk.Tk):
             return
         self.apply(command=tag_sources_command(src, out, self.report_path, dry))
 
+    def rename_files(self):
+        """Renomme les originaux et leurs copies sur un gabarit modifiable.
+
+        Le gabarit s'ouvre dans un champ de texte : l'utilisateur le voit et le
+        change avant tout lancement. Il est mémorisé dans gui.json.
+        """
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("SimplyConvert",
+                                "Un traitement est déjà en cours.")
+            return
+        src = self.src_var.get().strip()
+        out = self.out_var.get().strip()
+        if not src or not os.path.isdir(src) or not out or not os.path.isdir(out):
+            messagebox.showwarning(
+                "SimplyConvert",
+                "Choisissez un dossier source et un dossier de sortie valides.")
+            return
+        pattern = simpledialog.askstring(
+            "Renommer les fichiers",
+            "Gabarit du nouveau nom (sans extension) :\n"
+            "champs : track, disc, artist, title, album, year\n"
+            "exemple : {track:02d}-{artist}-{title}",
+            initialvalue=self.rename_pattern, parent=self)
+        if pattern is None:
+            self.q.put("— renommage annulé, rien n'a été renommé —")
+            return
+        pattern = " ".join(str(pattern).split())
+        error = rename_pattern_error(pattern)
+        if error:
+            messagebox.showwarning("SimplyConvert", error)
+            return
+        self.rename_pattern = pattern
+        save_settings(self.current_settings())
+        dry = bool(self.dry_var.get())
+        if dry:
+            question = ("Lister les renommages sans rien changer "
+                        "(simulation) ?\n\nGabarit :\n" + pattern
+                        + "\n\nDossier source :\n" + src)
+        else:
+            question = (
+                "Renommer les ORIGINAUX et leurs copies ?\n\n"
+                "Gabarit :\n" + pattern + "\n\n"
+                "Les noms viennent des balises des copies ; un artiste ou un "
+                "titre manquant laisse le fichier tel quel. Aucun morceau "
+                "n'est supprimé ni reconverti. Le plan est écrit avant le "
+                "premier renommage et un arrêt se reprend en relançant."
+                "\n\nDossier source :\n" + src)
+        if not messagebox.askyesno("SimplyConvert", question):
+            self.q.put("— renommage annulé, rien n'a été renommé —")
+            return
+        self.apply(command=rename_files_command(src, out, self.report_path,
+                                                 pattern, dry))
+
     def prune_copies(self):
         """Liste les copies sans source, puis les supprime après accord."""
         if self.proc and self.proc.poll() is None:
@@ -1340,8 +1456,8 @@ class App(tk.Tk):
         self.t_start = time.monotonic()
 
         if command:
-            # Commande imposée (tag-sources) : ses options ne sont pas celles
-            # de la conversion, donc rien n'est ajouté ici.
+            # Commande imposée (tag-sources, rename-files) : ses options ne
+            # sont pas celles de la conversion, donc rien n'est ajouté ici.
             cmd = list(command)
         else:
             mode = mode or self.mode_var.get()

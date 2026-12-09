@@ -5,8 +5,9 @@
 Applies the same compression (Ogg/Opus with ReplayGain) and online
 identification (AcoustID/MusicBrainz) engines as the Android app to a PC
 music folder. **Originals are never touched**, except by the explicit
-`tag-sources` action (button **TAGGUER LES ORIGINAUX**, with confirmation);
-results land in a separate output tree.
+`tag-sources` action (button **TAGGUER LES ORIGINAUX**) and the
+`rename-files` one (button **RENOMMER LES FICHIERS**), both with
+confirmation; results land in a separate output tree.
 
 ## Install
 
@@ -72,6 +73,13 @@ bouton les relance comme les autres.
   et les dates ne changent pas (rien à reconvertir). Le journal
   `.simplyconvert_source_tags.json` permet de revenir en arrière ; en mode
   simulation, le bouton ne fait que lister les fichiers à compléter.
+- **RENOMMER LES FICHIERS** ouvre le gabarit de `rename-files` dans un champ
+  modifiable (`{track:02d}-{artist}-{title}` au départ, champs `track`,
+  `disc`, `artist`, `title`, `album`, `year`), le mémorise dans `gui.json`,
+  puis demande confirmation : les originaux **et** leurs copies prennent le
+  même nom, un champ inconnu est refusé avant le lancement, et un artiste ou
+  un titre manquant laisse le fichier tel quel. Aucun morceau n'est supprimé
+  ni reconverti ; en mode simulation, le bouton ne fait que lister le plan.
 - Le journal est borné à 15 000 lignes, avec un menu (clic droit) pour le
   copier ou l'enregistrer ; une ligne `⏳ fichier · 12 s` indique en permanence
   le fichier en cours, sans ajouter de lignes au journal pendant un long
@@ -126,8 +134,13 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   fichier tel quel, et deux homonymes prennent ` (2)`. Les `.lrc` suivent, et
   la ligne `FILE` des `.cue` est réécrite. Manifeste, caches et `tags.csv`
   suivent dans le même passage (taille et date inchangées : rien n'est
-  réidentifié). Le plan est écrit avant le premier `rename` : `--dry-run` le
-  liste dans `rename_plan.tsv`, et un arrêt se reprend en relançant.
+  réidentifié). Le nom est utilisable partout : `<`, `>`, `:`, `"`, `/`, `\`,
+  `|`, `?`, `*` et les sauts de ligne deviennent `_`, un point ou une espace
+  de fin tombe, les noms refusés par Windows (`CON`, `NUL`, `COM1`…) reçoivent
+  un `_`, et un nom que le système refuse quand même laisse le fichier sous son
+  nom d'origine (aucun `.rvtmp` oublié). Le plan est écrit avant le premier
+  `rename` : `--dry-run` le liste dans `rename_plan.tsv`, et un arrêt se
+  reprend en relançant.
 - `compressidentify` — both in one pass
 - `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
   laissé libre à la machine).
@@ -207,7 +220,8 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   affublait de fausses balises. L'artiste est lu sur la copie et, si elle n'a
   aucune balise (taggage raté, vieille copie), sur son **original via le
   manifeste**.
-- fichiers annexes (scans `jpg/jpeg`, `txt`, `doc/docx/odt`, `xls/xlsx/ods`) :
+- fichiers annexes (scans `jpg/jpeg`, `txt`, paroles `lrc`, `doc/docx/odt`,
+  `xls/xlsx/ods`) :
   recopiés à l'identique dans l'arbre de sortie, mais **seulement s'ils ont
   changé** (même taille et date au moins aussi récente : la copie est laissée
   intacte). Ils comptent dans la progression (`[42/11622] annexe :

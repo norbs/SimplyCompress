@@ -89,7 +89,7 @@ LOSSLESS_EXTENSIONS = {"flac", "wav", "riff", "bwf", "alac"}
 # Fichiers non-audio recopiés tels quels (même nom, même arbre relatif,
 # écrasement si la destination existe) — voir cmd_compress.
 COPY_AS_IS_EXTENSIONS = {
-    "jpg", "jpeg", "txt", "doc", "docx",
+    "jpg", "jpeg", "txt", "lrc", "doc", "docx",
     "odt", "xls", "xlsx", "ods",
 }
 
@@ -1851,8 +1851,8 @@ def copy_tags_with_cover(src: str, opus_path: str, rg: tuple):
 
 def _walk_meta_files(root: str, out_root: str):
     """Yield (abs_path, rel_dir, stem, ext) for every file whose extension is
-    in COPY_AS_IS_EXTENSIONS. Used by cmd_compress to recopy jpg/png/txt/doc/
-    docx/odt/xls/xlsx/ods as-is (no conversion, no retagging, overwrite on clash).
+    in COPY_AS_IS_EXTENSIONS. Used by cmd_compress to recopy jpg/jpeg/txt/lrc/
+    doc/docx/odt/xls/xlsx/ods as-is (no conversion, no retagging, overwrite on clash).
     Mirrors walk_library's exclude rules (skip hidden dirs, and skip the output
     tree when it overlaps the source tree).
     """
@@ -2218,7 +2218,7 @@ def cmd_compress(args) -> dict:
         if rel_loser not in manifest and rel_winner in manifest:
             manifest[rel_loser] = manifest[rel_winner]
 
-    # Recopie exacte des fichiers annexes (jpg/jpeg/png/txt/doc/docx/odt/xls/
+    # Recopie exacte des fichiers annexes (jpg/jpeg/txt/lrc/doc/docx/odt/xls/
     # xlsx/ods) dans la sortie, même nom, écrasement si présent.
     meta_list: list[str] = []
     meta_kept = 0
@@ -4053,6 +4053,11 @@ RENAME_FIELDS = ("track", "disc", "artist", "title", "album", "year")
 # Fichiers annexes qui portent le nom de la piste : ils suivent le renommage.
 RENAME_SIDECARS = (".lrc", ".cue")
 _NAME_UNSAFE = '<>:"/\\|?*'
+# Noms refusés par Windows, même suivis d'une extension (« CON.flac »).
+_WIN_RESERVED = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)])
 
 # Balises recopiées de la copie vers l'original : le contrat (§4) sans les
 # gains ReplayGain (mesurés sur la copie, pas sur l'original) ni la pochette
@@ -4493,7 +4498,12 @@ def sanitize_name_part(text: str, limit: int = 80) -> str:
     text = text.translate({ord(ch): "_" for ch in _NAME_UNSAFE})
     text = "".join(ch for ch in text if ord(ch) >= 32)
     text = " ".join(text.split())
-    return text.strip(" .")[:limit].strip(" .")
+    text = text.strip(" .")[:limit].strip(" .")
+    # « CON », « NUL », « COM1 »… : Windows refuse ces noms même avec une
+    # extension. Un `_` les rend utilisables sans perdre le nom voulu.
+    if text.split(".")[0].upper() in _WIN_RESERVED:
+        text += "_"
+    return text
 
 
 def rename_values(tags: dict) -> dict:
@@ -4755,6 +4765,13 @@ def cmd_rename_files(args) -> dict:
         except OSError as e:
             failures.append({"source": item["old"], "stage": "rename",
                              "reason": str(e)})
+            # Nom refusé par le système (caractère interdit, chemin trop long
+            # sous Windows…) : on rend tout de suite son nom d'origine au lieu
+            # de laisser un `.rvtmp` jusqu'au prochain passage.
+            try:
+                os.rename(tmp, item["old"])
+            except OSError:
+                pass
             continue
         renamed += 1
         if item["kind"] == "sidecar" and item["old"].endswith(".cue"):
