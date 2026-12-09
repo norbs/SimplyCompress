@@ -92,6 +92,21 @@ def default_prune_report() -> str:
     return os.path.join(tempfile.gettempdir(), "simplyconvert_prune.json")
 
 
+def tag_sources_command(src: str, out: str, report: str = "",
+                        dry_run: bool = False) -> list:
+    """Commande de taggage des ORIGINAUX (`tag-sources`).
+
+    Les balises viennent des copies : dès que `dry_run` est faux, les
+    originaux sont modifiés pour de bon, d'où la confirmation dans la fenêtre.
+    """
+    cmd = [sys.executable, "-u", SCRIPT, "tag-sources", src, "-o", out]
+    if report:
+        cmd += ["--report", report]
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd
+
+
 def run_prune(src: str, out: str, report: str = "", delete: bool = False):
     """Lance le balayage : renvoie (plan, lignes du journal)."""
     report = report or default_prune_report()
@@ -550,6 +565,7 @@ class ManualTagDialog(tk.Toplevel):
                                          self.index)
         self.cache.save()
         self.index.save()
+        sc.write_tags_csv(self.out_dir, self.cache, self.index)
         self.genre_status.configure(
             text=f"{written} copie(s) de {artist} → {genre}"
                  + ("" if written == len(paths)
@@ -575,6 +591,7 @@ class ManualTagDialog(tk.Toplevel):
                                          self.index)
         self.cache.save()
         self.index.save()
+        sc.write_tags_csv(self.out_dir, self.cache, self.index)
         self.year_status.configure(
             text=(f"{os.path.basename(path)} → {year}" if written
                   else f"{os.path.basename(path)} : année non écrite"))
@@ -779,7 +796,17 @@ class App(tk.Tk):
                                     activeforeground=TEXT, relief="flat",
                                     font=("TkDefaultFont", 11), padx=16, pady=6,
                                     cursor="hand2")
-        self.manual_btn.pack(side="left")
+        self.manual_btn.pack(side="left", padx=(0, 8))
+        # Taggage des ORIGINAUX : recopie sur eux les balises que leur copie
+        # porte en plus. C'est la seule action qui écrit dans la bibliothèque
+        # source, donc elle demande confirmation avant de lancer.
+        self.tag_src_btn = tk.Button(more, text="TAGGUER LES ORIGINAUX",
+                                     command=self.tag_sources,
+                                     bg=PANEL, fg=TEXT, activebackground=BG,
+                                     activeforeground=TEXT, relief="flat",
+                                     font=("TkDefaultFont", 11), padx=16, pady=6,
+                                     cursor="hand2")
+        self.tag_src_btn.pack(side="left")
 
         # ------------------------------------------------------------------
         # Progression + annulation
@@ -1207,6 +1234,43 @@ class App(tk.Tk):
             return
         ManualTagDialog(self, out)
 
+    def tag_sources(self):
+        """Complète les ORIGINAUX avec les balises que leurs copies portent.
+
+        Seuls les champs vides sont remplis, et la pochette de la copie ne
+        comble qu'un original qui n'en a pas : le dialogue le dit avant
+        d'écrire, puisque c'est le seul bouton qui touche la source.
+        """
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("SimplyConvert",
+                                "Un traitement est déjà en cours.")
+            return
+        src = self.src_var.get().strip()
+        out = self.out_var.get().strip()
+        if not src or not os.path.isdir(src) or not out or not os.path.isdir(out):
+            messagebox.showwarning(
+                "SimplyConvert",
+                "Choisissez un dossier source et un dossier de sortie valides.")
+            return
+        dry = bool(self.dry_var.get())
+        if dry:
+            question = ("Lister les originaux à compléter, sans rien écrire "
+                        "(simulation) ?\n\nDossier source :\n" + src)
+        else:
+            question = (
+                "Écrire dans les ORIGINAUX les balises que leurs copies "
+                "portent en plus ?\n\n"
+                "Seuls les champs vides sont remplis ; une pochette n'est "
+                "ajoutée que si l'original n'en a pas. Aucun morceau n'est "
+                "supprimé ni reconverti, et le journal "
+                "(.simplyconvert_source_tags.json) permet de revenir en "
+                "arrière (--revert).\n\n"
+                "Dossier source :\n" + src)
+        if not messagebox.askyesno("SimplyConvert", question):
+            self.q.put("— taggage des originaux annulé, rien n'a été écrit —")
+            return
+        self.apply(command=tag_sources_command(src, out, self.report_path, dry))
+
     def prune_copies(self):
         """Liste les copies sans source, puis les supprime après accord."""
         if self.proc and self.proc.poll() is None:
@@ -1242,7 +1306,7 @@ class App(tk.Tk):
         self.q.put(f"— nettoyage terminé : {len(done.get('copies') or [])} "
                    "copie(s) supprimée(s) —")
 
-    def apply(self, extra=None, mode=None):
+    def apply(self, extra=None, mode=None, command=None):
         src = self.src_var.get().strip()
         out = self.out_var.get().strip()
         if not src or not os.path.isdir(src):
@@ -1275,20 +1339,25 @@ class App(tk.Tk):
         self.last_lbl.configure(text="")
         self.t_start = time.monotonic()
 
-        mode = mode or self.mode_var.get()
-        cmd = [sys.executable, "-u", SCRIPT, mode, src, "-o", out,
-               "--report", self.report_path]
-        # Bitrate / auto-volume / speed / cores only exist for the compress
-        # modes; the identify parser would reject them ("argument inconnu").
-        if mode != "identify":
-            cmd += ["--bitrate", str(self.br_var.get())]
-            if not self.auto_var.get():
-                cmd.append("--no-auto-volume")
-            if self.fast_var.get():
-                cmd.append("--fast")
-            cmd += ["--jobs", str(self._clamped_jobs())]
-        if self.dry_var.get():
-            cmd.append("--dry-run")
+        if command:
+            # Commande imposée (tag-sources) : ses options ne sont pas celles
+            # de la conversion, donc rien n'est ajouté ici.
+            cmd = list(command)
+        else:
+            mode = mode or self.mode_var.get()
+            cmd = [sys.executable, "-u", SCRIPT, mode, src, "-o", out,
+                   "--report", self.report_path]
+            # Bitrate / auto-volume / speed / cores only exist for the compress
+            # modes; the identify parser would reject them ("argument inconnu").
+            if mode != "identify":
+                cmd += ["--bitrate", str(self.br_var.get())]
+                if not self.auto_var.get():
+                    cmd.append("--no-auto-volume")
+                if self.fast_var.get():
+                    cmd.append("--fast")
+                cmd += ["--jobs", str(self._clamped_jobs())]
+            if self.dry_var.get():
+                cmd.append("--dry-run")
         if extra:
             # Reprise ciblée : --retry-report ne retraite que les échecs.
             cmd += list(extra)

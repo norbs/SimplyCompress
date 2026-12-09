@@ -21,8 +21,20 @@ Applies the SAME two engines as the app to a PC music folder:
   identify   Fingerprint each track (chromaprint, like the app) and fill
              artist/title/album/date/cover from AcoustID + MusicBrainz +
              Cover Art Archive. Tags are written ONLY on the output-tree
-             copies (converted files and copied originals) — source files
-             are read-only for this tool, ever.
+             copies (converted files and copied originals) — this command
+             never writes a source file.
+  tag-sources  Copy back onto the ORIGINALS the tags their copy carries in
+             addition (year, genre, isrc, label, cover…), and only where the
+             original has nothing: an existing value is never replaced unless
+             `--overwrite`. This is the ONLY command that writes an original,
+             and only when it is asked for. Each file goes through a checked
+             temporary copy + os.replace, keeps its original date, and the
+             pass is journalled (resume, `--revert`).
+  rename-files  Rename each original and its copy to
+             tracknumber-artist-title.ext (same stem on both sides), then
+             follow the manifest, the caches and tags.csv. Values come from
+             the copies' tags; a missing artist or title leaves the file as
+             it is, and `--dry-run` writes the plan only.
 
   compressidentify  compress + identify in one pass (tagging + compression).
 
@@ -31,6 +43,8 @@ Requires: ffmpeg/ffprobe, python3-numpy, python3-mutagen, libchromaprint.
 
 import argparse
 import base64
+import csv
+import hashlib
 import json
 import os
 import random
@@ -51,7 +65,9 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from mutagen import File as MutagenFile, MutagenError
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1
+from mutagen.id3 import (APIC, COMM, ID3, TALB, TBPM, TCOM, TCON, TCOP, TDRC,
+                         TIT2, TPE1, TPE2, TPOS, TPUB, TRCK, TSRC, TXXX,
+                         USLT)
 from mutagen.mp4 import MP4Cover
 from mutagen.oggopus import OggOpus
 
@@ -191,6 +207,45 @@ COVER_CACHE_NAME = ".simplyconvert_covers"
 # Rapport de fin (résumé + liste des échecs) : sert au GUI pour proposer de
 # reprendre les seuls fichiers ratés, et à SimplyPlay pour lire un état.
 REPORT_NAME = ".simplyconvert_report.json"
+# Tableau de contrôle lisible : une ligne par copie et ses balises. Réécrit en
+# entier après chaque passage qui change quelque chose (compression, taggage,
+# identification, repair, taggage à la main).
+TAGS_CSV_NAME = "tags.csv"
+# (colonne, noms lus pour la remplir) : les clés du contrat (TAG_CONTRACT §4)
+# plus les gains ReplayGain. Une balise hors de cette liste n'est pas perdue
+# pour autant : elle va dans la colonne `autres`.
+TAGS_CSV_FIELDS = (
+    ("artiste", ("artist",)),
+    ("albumartiste", ("albumartist",)),
+    ("titre", ("title",)),
+    ("album", ("album",)),
+    ("piste", ("tracknumber", "track")),
+    ("pistes_totales", ("tracktotal", "totaltracks")),
+    ("disque", ("discnumber", "disc")),
+    ("disques_totaux", ("disctotal", "totaldiscs")),
+    ("annee", ("date", "year")),
+    ("genre", ("genre",)),
+    ("compositeur", ("composer",)),
+    ("commentaire", ("comment",)),
+    ("paroles", ("lyrics",)),
+    ("bpm", ("bpm",)),
+    ("isrc", ("isrc",)),
+    ("label", ("label",)),
+    ("catalognumero", ("catalognumber",)),
+    ("codebarre", ("barcode",)),
+    ("copyright", ("copyright",)),
+    ("replaygain_piste_gain", ("replaygain_track_gain",)),
+    ("replaygain_piste_peak", ("replaygain_track_peak",)),
+    ("replaygain_album_gain", ("replaygain_album_gain",)),
+    ("replaygain_album_peak", ("replaygain_album_peak",)),
+)
+TAGS_CSV_OTHER = "autres"
+TAGS_CSV_COLUMNS = (("chemin",) + tuple(name for name, _names
+                                         in TAGS_CSV_FIELDS)
+                    + ("pending", TAGS_CSV_OTHER))
+# Images de pochette : des octets, pas du texte — hors du tableau.
+TAGS_CSV_HIDDEN = frozenset({"metadata_block_picture", "coverart", "covr",
+                             "apic", "picture"})
 
 # Cover-art scratch files land in the OS temp dir (not a hardcoded /tmp —
 # that path does not exist on Windows).
@@ -377,6 +432,183 @@ def write_report(path: str, report: dict) -> None:
         os.replace(tmp, path)
     except OSError as e:
         log(f"(rapport non écrit : {e})")
+
+
+def _copy_tag_text(tags, *names) -> str:
+    """Première balise texte non vide parmi `names`."""
+    for name in names:
+        text = first_tag_text(read_field(tags, name))
+        if text:
+            return text
+    return ""
+
+
+def _track_number(text: str) -> str:
+    """« 03/12 » → « 3 » : le numéro seul, pour trier dans un tableur."""
+    text = str(text or "").split("/")[0].strip()
+    return str(int(text)) if text.isdigit() else text
+
+
+def _other_tags(tags) -> str:
+    """Balises sans colonne : `clé=valeur`, séparées par ` | `."""
+    try:
+        names = list(tags.keys())
+    except AttributeError:
+        return ""
+    known = {names[0] for _column, names in TAGS_CSV_FIELDS}
+    items = []
+    for name in names:
+        key = str(name).lower()
+        # « tpe1 » est le cadre ID3 de `artist` : la balise a déjà sa colonne.
+        if _id3_key(key) in known or key in TAGS_CSV_HIDDEN:
+            continue
+        text = first_tag_text(read_field(tags, name))
+        if text:
+            items.append(f"{key}={text}")
+    return " | ".join(sorted(items))
+
+
+def read_copy_tags(copy_path: str) -> dict:
+    """Toutes les balises d'une copie lues sur le disque (aucune écriture)."""
+    try:
+        audio = MutagenFile(copy_path, easy=True)
+        tags = (audio.tags or {}) if audio is not None else {}
+    except (MutagenError, OSError, TypeError, AttributeError):
+        return {}
+    read = {names[0]: _copy_tag_text(tags, *names)
+            for _column, names in TAGS_CSV_FIELDS}
+    read["tracknumber"] = _track_number(read["tracknumber"])
+    read[TAGS_CSV_OTHER] = _other_tags(tags)
+    return read
+
+
+def _previous_tags(previous) -> dict:
+    """Ligne précédente du tableau, par nom de balise (vide si inconnue)."""
+    if not (isinstance(previous, list)
+            and len(previous) == len(TAGS_CSV_COLUMNS)):
+        return {}
+    row = dict(zip(TAGS_CSV_COLUMNS, previous))
+    kept = {names[0]: row[column] for column, names in TAGS_CSV_FIELDS}
+    kept["pending"] = row["pending"].split()
+    kept[TAGS_CSV_OTHER] = row[TAGS_CSV_OTHER]
+    return kept
+
+
+def tags_csv_row(copy_path: str, record=None, entry=None, previous=None,
+                 tags=None, fresh=False) -> list:
+    """Une ligne du tableau : chemin, toutes les balises, puis les champs
+    encore manquants (`pending`, séparés par une espace) et les autres
+    balises (`autres`).
+
+    Les valeurs viennent du cache d'identification, puis de l'index des copies
+    vérifiées, puis de la ligne précédente, puis du fichier (`tags`). Une
+    copie réécrite par `repair` (`fresh`) va dans l'autre sens : le disque dit
+    vrai.
+    """
+    record = record if isinstance(record, dict) else {}
+    entry = entry if isinstance(entry, dict) else {}
+    tags = tags if isinstance(tags, dict) else {}
+    kept = _previous_tags(previous)
+    sources = ((tags, record, entry, kept) if fresh
+               else (record, entry, kept, tags))
+
+    def pick(*keys) -> str:
+        for source in sources:
+            for key in keys:
+                value = source.get(key)
+                if isinstance(value, (list, tuple)):
+                    value = " ".join(str(item) for item in value)
+                if str(value or "").strip():
+                    return str(value).strip()
+        return ""
+
+    row = [copy_path]
+    row.extend(pick(*names) for _column, names in TAGS_CSV_FIELDS)
+    row.append(pick("pending"))
+    row.append(pick(TAGS_CSV_OTHER))
+    return row
+
+
+def load_tags_csv(path: str) -> dict:
+    """Lignes déjà écrites du tableau, par chemin (en-tête vérifié)."""
+    rows: dict = {}
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f, delimiter=";")
+            if list(next(reader, None) or ()) != list(TAGS_CSV_COLUMNS):
+                return {}
+            for row in reader:
+                if len(row) == len(TAGS_CSV_COLUMNS) and row[0]:
+                    rows[row[0]] = row
+    except OSError:
+        return {}
+    return rows
+
+
+def write_tags_csv(out_root: str, cache=None, index=None,
+                   manifest=None, reread=()) -> str:
+    """Écrit `<sortie>/tags.csv` : une ligne par copie et ses balises.
+
+    Les valeurs viennent du cache d'identification, puis de l'index des copies
+    vérifiées, puis du tableau précédent. Un fichier n'est relu que s'il est
+    nouveau ou si son chemin est passé dans `reread` (copies réécrites par
+    `repair`) : relire 6 500 copies coûterait ~5 min à chaque passage, alors
+    qu'un fichier déjà décrit ne change pas sans être signalé. Les colonnes
+    sont celles de `TAGS_CSV_FIELDS` ; toute autre balise va dans `autres`
+    (images de pochette exclues : ce ne sont pas des textes). Le fichier est
+    écrit en entier, en une fois (jamais à moitié), après chaque passage qui
+    change une copie : outil d'inspection, pas une source de vérité. Renvoie
+    son chemin ("" si l'écriture a échoué).
+    """
+    out_root = os.path.abspath(out_root)
+    try:
+        cache = cache if cache is not None else LookupCache(
+            os.path.join(out_root, LOOKUP_CACHE_NAME))
+        index = index if index is not None else TaggedIndex(
+            os.path.join(out_root, TAGGED_INDEX_NAME))
+        records = cache.records()
+        entries = index.entries()
+        copies = {path for path in set(records) | set(entries)
+                  if os.path.isfile(path)}
+        if manifest is None:
+            try:
+                with open(os.path.join(out_root, MANIFEST_NAME),
+                          encoding="utf-8") as f:
+                    manifest = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                manifest = {}
+        for rel_out in (manifest or {}).values():
+            if isinstance(rel_out, str):
+                path = os.path.join(out_root, rel_out)
+                if os.path.isfile(path):
+                    copies.add(path)
+        path = os.path.join(out_root, TAGS_CSV_NAME)
+        kept = load_tags_csv(path)
+        again = {os.path.abspath(item) for item in reread or ()}
+        rows = []
+        for copy in sorted(copies):
+            record, entry = records.get(copy), entries.get(copy)
+            previous = kept.get(copy)
+            fresh = copy in again
+            # Un fichier déjà décrit n'est pas relu : le cache, l'index et la
+            # ligne précédente (piste comprise) suffisent.
+            tags = {} if previous is not None and not fresh \
+                else read_copy_tags(copy)
+            rows.append(tags_csv_row(copy, record, entry, previous, tags,
+                                     fresh))
+        tmp = path + ".tmp"
+        # BOM UTF-8 et séparateur « ; » : Excel et LibreOffice en français
+        # ouvrent le fichier directement.
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f, delimiter=";", lineterminator="\r\n")
+            writer.writerow(TAGS_CSV_COLUMNS)
+            writer.writerows(rows)
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"(tags.csv non écrit : {e})")
+        return ""
+    log(f"Balises : {len(rows)} copie(s) dans {TAGS_CSV_NAME}")
+    return path
 
 
 def _read_retry_report(report_path: str) -> dict:
@@ -655,6 +887,23 @@ class RgCache:
         st = os.stat(src)
         return f"{os.path.realpath(src)}::{st.st_size}::{int(st.st_mtime)}"
 
+    def remap_path(self, old: str, new: str) -> int:
+        """Suit un fichier renommé : seule la tête de clé change.
+
+        Un `rename` ne touche ni la taille ni la date, donc la fin de la clé
+        (`::taille::mtime`) reste valable : aucune analyse n'est rejouée.
+        """
+        old_prefix = os.path.realpath(old) + "::"
+        new_prefix = os.path.realpath(new) + "::"
+        with self.lock:
+            moved = [(key, value) for key, value in self.data.items()
+                     if key.startswith(old_prefix)]
+            for key, value in moved:
+                self.data.pop(key, None)
+                self.data[new_prefix + key[len(old_prefix):]] = value
+                self.dirty = True
+            return len(moved)
+
     def forget(self, src: str) -> bool:
         """Oublie les entrées d'un fichier, quel que soit son état passé.
 
@@ -819,6 +1068,16 @@ class TaggedIndex:
         with self.lock:
             self.data[copy_path] = entry
             self.dirty = True
+
+    def remap_path(self, old: str, new: str) -> bool:
+        """Suit une copie renommée (même taille, même date : rien à relire)."""
+        with self.lock:
+            entry = self.data.pop(old, None)
+            if entry is None:
+                return False
+            self.data[new] = entry
+            self.dirty = True
+            return True
 
     def forget(self, copy_path: str) -> bool:
         """Retire une copie de l'index : elle sera relue au prochain passage."""
@@ -1399,6 +1658,18 @@ _ID3_FRAME_FOR = {
     "album": "TALB",
     "date": "TDRC",
     "genre": "TCON",
+    "albumartist": "TPE2",
+    "tracknumber": "TRCK",
+    "discnumber": "TPOS",
+    "composer": "TCOM",
+    "bpm": "TBPM",
+    "isrc": "TSRC",
+    "copyright": "TCOP",
+    "label": "TPUB",
+    "comment": "COMM",
+    "lyrics": "USLT",
+    "catalognumber": "TXXX:CATALOGNUMBER",
+    "barcode": "TXXX:BARCODE",
 }
 _ID3_WRITE_FRAMES = {
     "title": TIT2,
@@ -1640,6 +1911,8 @@ def cmd_prune(args) -> dict:
             manifest = {}
         plan = prune_outputs(src_root, out_root, manifest,
                              delete=bool(getattr(args, "delete", False)))
+        if plan["deleted"]:
+            write_tags_csv(out_root)
     return {"out_root": out_root,
             "report": {"version": 1, "command": "prune",
                        "source": src_root, "output": out_root,
@@ -2037,6 +2310,11 @@ def cmd_compress(args) -> dict:
     }
     if prune is not None:
         report["prune"] = prune
+    # Les copies viennent de changer (nouvelles copies, nettoyage) : le
+    # tableau des balises est réécrit avant le rapport — sauf en simulation,
+    # où rien ne doit être écrit.
+    if not getattr(args, "dry_run", False):
+        write_tags_csv(out_root, manifest=manifest)
     return {"out_root": out_root, "manifest": manifest, "report": report}
 
 
@@ -3134,6 +3412,7 @@ def cmd_repair(args) -> dict:
         repaired = 0
     else:
         repaired = 0
+        repaired_paths: list = []
         for path, current, hints in suspicious:
             try:
                 audio = MutagenFile(path, easy=True)
@@ -3152,10 +3431,14 @@ def cmd_repair(args) -> dict:
                 continue
             cache.forget(path)
             index.forget(path)
+            repaired_paths.append(path)
             log(f"  {os.path.relpath(path, out_root)} : « {current} » → "
                 f"« {hints['artist']} »")
         cache.save()
         index.save()
+        # Ces copies ne sont plus ni dans le cache ni dans l'index : sans
+        # `reread`, le tableau garderait l'ancien artiste.
+        write_tags_csv(out_root, cache, index, reread=repaired_paths)
 
     log(f"\nRepair : {len(suspicious)} copie(s) dont l'artiste contredit "
         f"l'original"
@@ -3700,6 +3983,8 @@ def cmd_identify(args, compress_result=None):
     lookup_cache.save()
     tagged.save()
     artist_cache.save()
+    if not getattr(args, "dry_run", False):
+        write_tags_csv(out_root, lookup_cache, tagged)
     if incomplete:
         log(f"\n{incomplete} copie(s) déjà taguée(s) mais sans année/genre : "
             "ignorée(s) ce passage (listées dans meta_pending du rapport ; "
@@ -3755,6 +4040,776 @@ def cmd_identify(args, compress_result=None):
 # CLI
 # ----------------------------------------------------------------------------
 
+# ----------------------------------------------------------------------------
+# tag-sources / rename-files : mettre les ORIGINAUX à jour
+# ----------------------------------------------------------------------------
+
+SOURCE_TAG_JOURNAL = ".simplyconvert_source_tags.json"
+RENAME_JOURNAL = ".simplyconvert_rename.json"
+RENAME_PLAN_TSV = "rename_plan.tsv"
+RENAME_TMP_SUFFIX = ".rvtmp"
+DEFAULT_RENAME_PATTERN = "{track:02d}-{artist}-{title}"
+RENAME_FIELDS = ("track", "disc", "artist", "title", "album", "year")
+# Fichiers annexes qui portent le nom de la piste : ils suivent le renommage.
+RENAME_SIDECARS = (".lrc", ".cue")
+_NAME_UNSAFE = '<>:"/\\|?*'
+
+# Balises recopiées de la copie vers l'original : le contrat (§4) sans les
+# gains ReplayGain (mesurés sur la copie, pas sur l'original) ni la pochette
+# (traitée à part, et seulement si l'original n'en a pas).
+SOURCE_TAG_KEYS = ("title", "artist", "album", "albumartist", "tracknumber",
+                   "tracktotal", "discnumber", "disctotal", "date", "genre",
+                   "composer", "comment", "bpm", "isrc", "copyright",
+                   "lyrics", "label", "catalognumber", "barcode")
+
+_SOURCE_ID3_FRAMES = {
+    "title": TIT2, "artist": TPE1, "album": TALB, "albumartist": TPE2,
+    "date": TDRC, "genre": TCON, "composer": TCOM, "bpm": TBPM,
+    "isrc": TSRC, "copyright": TCOP, "label": TPUB,
+}
+# Cadres qui portent une langue et une description (FrameID = « COMM::eng »).
+_SOURCE_ID3_SPECIAL = {"comment": (COMM, {"lang": "eng", "desc": ""}),
+                       "lyrics": (USLT, {"lang": "eng", "desc": ""})}
+_SOURCE_TXXX = {"catalognumber", "barcode"}
+_SOURCE_ID3_FRAME_NAMES = {
+    "title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2",
+    "date": "TDRC", "genre": "TCON", "composer": "TCOM", "bpm": "TBPM",
+    "isrc": "TSRC", "copyright": "TCOP", "label": "TPUB", "comment": "COMM",
+    "lyrics": "USLT", "tracknumber": "TRCK", "tracktotal": "TRCK",
+    "discnumber": "TPOS", "disctotal": "TPOS",
+    "catalognumber": "TXXX:CATALOGNUMBER", "barcode": "TXXX:BARCODE",
+}
+
+
+def _load_json(path: str, default):
+    """JSON du disque, ou `default` s'il manque ou est d'une autre forme."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return default
+    return data if isinstance(data, type(default)) else default
+
+
+def _save_json_atomic(path: str, data) -> None:
+    """Écrit un JSON d'un bloc (tmp + replace) : jamais un fichier tronqué."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _source_values(path: str) -> dict:
+    """{clé du contrat: [valeurs]} relu sur le disque, sans l'interface easy.
+
+    Sert de contrôle après écriture : chaque valeur annoncée doit être là.
+    « 3/12 » est coupé en `tracknumber` + `tracktotal`, comme le contrat.
+    """
+    values: dict = {}
+    for name, items in _source_comments(path).items():
+        values.setdefault(_id3_key(name), []).extend(items)
+    for number, total in (("tracknumber", "tracktotal"),
+                          ("discnumber", "disctotal")):
+        if number not in values:
+            continue
+        heads = []
+        for item in values[number]:
+            head, _sep, tail = str(item).partition("/")
+            heads.append(head.strip())
+            if tail.strip():
+                values.setdefault(total, []).append(tail.strip())
+        values[number] = heads
+    return values
+
+
+def _write_source_tags(audio, fields: dict) -> set:
+    """Écrit {clé du contrat: valeur} sur un conteneur FLAC, Ogg ou ID3.
+
+    Renvoie les clés réellement posées : un conteneur ID3 range le total de
+    pistes dans `TRCK` (« 3/12 »), pas dans une balise à part.
+    """
+    if audio.tags is None:
+        audio.add_tags()
+    tags = audio.tags
+    written = set()
+    if not isinstance(tags, ID3):
+        for key, value in fields.items():
+            if str(value or ""):
+                audio[key] = [str(value)]
+                written.add(key)
+        return written
+    for number, total_key, frame_class in (("tracknumber", "tracktotal", TRCK),
+                                           ("discnumber", "disctotal", TPOS)):
+        num = str(fields.get(number) or "")
+        total = str(fields.get(total_key) or "")
+        if not (num or total):
+            continue
+        tags.delall(frame_class.__name__)
+        tags.add(frame_class(encoding=3,
+                             text=[f"{num}/{total}" if total else num]))
+        if num:
+            written.add(number)
+        if total:
+            written.add(total_key)
+    for key, value in fields.items():
+        if not str(value or "") or key in ("tracknumber", "tracktotal",
+                                            "discnumber", "disctotal"):
+            continue
+        frame_class = _SOURCE_ID3_FRAMES.get(key)
+        if frame_class is not None:
+            tags.delall(frame_class.__name__)
+            tags.add(frame_class(encoding=3, text=[str(value)]))
+            written.add(key)
+            continue
+        if key in _SOURCE_ID3_SPECIAL:
+            frame_class, extra = _SOURCE_ID3_SPECIAL[key]
+            tags.delall(frame_class.__name__)
+            tags.add(frame_class(encoding=3, text=[str(value)], **extra))
+            written.add(key)
+            continue
+        if key in _SOURCE_TXXX:
+            desc = key.upper()
+            tags.delall(f"TXXX:{desc}")
+            tags.add(TXXX(encoding=3, desc=desc, text=[str(value)]))
+            written.add(key)
+    return written
+
+
+def _write_source_cover(audio, data: bytes) -> None:
+    """Pose la pochette de la copie sur l'original qui n'en a pas."""
+    mime = ("image/png" if data.startswith(b"\x89PNG\r\n\x1a\n")
+            else "image/jpeg")
+    if isinstance(audio, FLAC):
+        pic = Picture()
+        pic.type, pic.mime, pic.desc = 3, mime, ""
+        pic.data = data
+        audio.add_picture(pic)
+        return
+    if audio.tags is not None and isinstance(audio.tags, ID3):
+        audio.tags.add(APIC(encoding=3, mime=mime, type=3, desc="", data=data))
+        return
+    pic = Picture()
+    pic.type, pic.mime, pic.desc = 3, mime, ""
+    pic.data = data
+    audio["metadata_block_picture"] = [base64.b64encode(pic.write())
+                                       .decode("ascii")]
+
+
+def _drop_source_field(audio, key: str) -> bool:
+    """Retire une balise (retour en arrière : la valeur d'avant était vide)."""
+    tags = audio.tags
+    if tags is None:
+        return False
+    if isinstance(tags, ID3):
+        frame = _SOURCE_ID3_FRAME_NAMES.get(key)
+        if not frame:
+            return False
+        tags.delall(frame)
+        return True
+    return drop_field(audio, key)
+
+
+def _drop_source_cover(audio, cover_sha: str = "") -> None:
+    """Retire la SEULE pochette ajoutée par `tag-sources`.
+
+    Une pochette que l'original portait déjà n'est jamais touchée : seule
+    l'image dont l'empreinte est celle du journal s'en va.
+    """
+    def added(data: bytes) -> bool:
+        return bool(cover_sha) and hashlib.sha256(data).hexdigest() == cover_sha
+
+    if isinstance(audio, FLAC):
+        keep = [pic for pic in audio.pictures
+                if not (pic.data and added(pic.data))]
+        audio.clear_pictures()
+        for pic in keep:
+            audio.add_picture(pic)
+        return
+    if audio.tags is not None and isinstance(audio.tags, ID3):
+        frames = audio.tags.getall("APIC")
+        keep = [frame for frame in frames
+                if not (frame.data and added(frame.data))]
+        if len(keep) != len(frames):
+            audio.tags.delall("APIC")
+            for frame in keep:
+                audio.tags.add(frame)
+        return
+    if audio.tags is not None:
+        raw = list(audio.tags.get("metadata_block_picture") or [])
+        keep = []
+        for item in raw:
+            try:
+                data = Picture(base64.b64decode(item)).data
+            except (ValueError, TypeError):
+                keep.append(item)
+                continue
+            if not (data and added(data)):
+                keep.append(item)
+        if len(keep) != len(raw):
+            if keep:
+                audio.tags["metadata_block_picture"] = keep
+            else:
+                audio.tags.pop("metadata_block_picture", None)
+
+
+def tag_source_file(src: str, fields: dict, cover: bytes = b"") -> set:
+    """Écrit `fields` (et `cover`) sur une copie temporaire de l'original,
+    contrôle le résultat, puis met cette copie en place.
+
+    L'original n'est jamais écrit en place : une coupure laisse un
+    `.tags.tmp`, jamais un fichier à moitié réécrit. Les dates d'origine sont
+    rendues après coup — sans elles, `--only-newer` reconvertirait toute la
+    bibliothèque.
+    """
+    st = os.stat(src)
+    tmp = src + ".tags.tmp"
+    shutil.copy2(src, tmp)
+    try:
+        audio = MutagenFile(tmp)
+        if audio is None:
+            raise RuntimeError("format non reconnu")
+        written = _write_source_tags(audio, fields) if fields else set()
+        if cover:
+            _write_source_cover(audio, cover)
+        audio.save()
+        values = _source_values(tmp)
+        for key in written:
+            want = str(fields.get(key) or "").strip()
+            got = [str(item).strip() for item in values.get(key) or ()]
+            if key in ("tracknumber", "discnumber"):
+                want = _track_number(want)
+                got = [_track_number(item) for item in got]
+            if want not in got:
+                raise RuntimeError(f"relecture : {key} absent "
+                                   f"(attendu « {want} »)")
+        if cover and not _source_picture(tmp):
+            raise RuntimeError("pochette non relue")
+        if abs(_mutagen_duration(tmp) - _mutagen_duration(src)) > 0.5:
+            raise RuntimeError("durée changée")
+        os.replace(tmp, src)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    os.utime(src, (st.st_atime, st.st_mtime))
+    return written
+
+
+def source_tag_plan(src_tags: dict, copy_tags: dict, overwrite=False) -> tuple:
+    """Champs à écrire sur l'original, et valeurs d'avant (journal).
+
+    Une valeur n'est écrite que si l'original ne la porte pas (ou si
+    `overwrite`), jamais le genre placeholder, jamais ReplayGain.
+    """
+    fields, previous = {}, {}
+    for key in SOURCE_TAG_KEYS:
+        want = str(copy_tags.get(key) or "").strip()
+        have = str(src_tags.get(key) or "").strip()
+        if not want or want == have:
+            continue
+        if key == "genre" and is_unusable_genre(want):
+            continue
+        if have and not overwrite:
+            continue
+        fields[key] = want
+        previous[key] = have
+    return fields, previous
+
+
+def _source_pair_list(src_root: str, out_root: str, manifest: dict) -> list:
+    """Couples (original, copie) du manifeste dont les deux fichiers existent."""
+    pairs = []
+    for rel_src, rel_out in sorted((manifest or {}).items()):
+        if not isinstance(rel_out, str):
+            continue
+        src = os.path.join(src_root, rel_src)
+        copy = os.path.join(out_root, rel_out)
+        if os.path.isfile(src) and os.path.isfile(copy):
+            pairs.append((src, copy))
+    return pairs
+
+
+def _revert_one_source(src: str, entry: dict) -> None:
+    """Remet les valeurs d'avant l'écriture (journal), et retire la pochette."""
+    st = os.stat(src)
+    tmp = src + ".tags.tmp"
+    shutil.copy2(src, tmp)
+    try:
+        audio = MutagenFile(tmp)
+        if audio is None:
+            raise RuntimeError("format non reconnu")
+        was = {key: value for key, value in (entry.get("was") or {}).items()}
+        fields = {key: value for key, value in was.items()
+                  if str(value or "").strip()}
+        if fields:
+            _write_source_tags(audio, fields)
+        for key, value in was.items():
+            if not str(value or "").strip():
+                _drop_source_field(audio, key)
+        if entry.get("cover"):
+            _drop_source_cover(audio, str(entry.get("cover_sha") or ""))
+        audio.save()
+        os.replace(tmp, src)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    os.utime(src, (st.st_atime, st.st_mtime))
+
+
+def cmd_tag_sources(args) -> dict:
+    """Recopie sur les ORIGINAUX les balises que leur copie porte en plus.
+
+    Rien n'est écrit si l'original a déjà une valeur (sauf `--overwrite`),
+    jamais le genre placeholder ni ReplayGain. La pochette de la copie comble
+    un original qui n'en a pas. Un manifeste absent ou un dossier vide ne fait
+    rien : les originaux ne sont touchés que s'ils ont une copie identifiée.
+    """
+    if not args.output:
+        sys.exit("tag-sources : précisez le dossier de sortie avec -o/--output "
+                 "(son manifeste dit quelle copie correspond à quel original)")
+    src_root = os.path.abspath(args.source)
+    out_root = os.path.abspath(args.output)
+    if not os.path.isdir(src_root) or not os.path.isdir(out_root):
+        sys.exit(f"tag-sources : dossier introuvable ({src_root} ou {out_root})")
+    guard_paths(src_root, out_root)
+    t_start = time.monotonic()
+    manifest = _load_json(os.path.join(out_root, MANIFEST_NAME), {})
+    journal_path = os.path.join(out_root, SOURCE_TAG_JOURNAL)
+    journal = _load_json(journal_path, {})
+    entries = (journal.get("entries")
+               if isinstance(journal.get("entries"), dict) else {})
+    pairs = _source_pair_list(src_root, out_root, manifest)
+    if getattr(args, "limit", None):
+        pairs = pairs[:int(args.limit)]
+    if getattr(args, "revert", False):
+        return _revert_source_tags(src_root, out_root, pairs, entries,
+                                   journal_path, t_start)
+    dry = bool(getattr(args, "dry_run", False))
+    log(f"\nBalises des originaux : {len(pairs)} couple(s) original/copie"
+        + (" (simulation, rien écrit)" if dry else ""))
+    tagged = covers = skipped = failed = 0
+    failures: list = []
+    for src, copy in pairs:
+        st = os.stat(src)
+        known = entries.get(src)
+        if (not dry and isinstance(known, dict)
+                and known.get("size") == st.st_size
+                and int(known.get("mtime") or 0) == int(st.st_mtime)):
+            skipped += 1
+            continue
+        fields, previous = source_tag_plan(read_copy_tags(src),
+                                           read_copy_tags(copy),
+                                           getattr(args, "overwrite", False))
+        cover = b"" if _source_picture(src) else (_source_picture(copy) or b"")
+        if not fields and not cover:
+            continue
+        rel = os.path.relpath(src, src_root)
+        if dry:
+            log(f"  (dry-run) {rel} : "
+                + (", ".join(sorted(fields)) or "rien")
+                + (" + pochette" if cover else ""))
+            tagged += 1
+            covers += bool(cover)
+            continue
+        try:
+            written = tag_source_file(src, fields, cover)
+        except (RuntimeError, MutagenError, OSError) as e:
+            failed += 1
+            failures.append({"source": rel,
+                             "output": os.path.relpath(copy, out_root),
+                             "stage": "tag_source", "reason": str(e)})
+            log(f"  échec : {rel} — {e}")
+            continue
+        # Taille d'APRÈS écriture, date d'AVANT : le journal doit reconnaître
+        # le fichier tel qu'il est au prochain passage (la date, elle, est
+        # rendue volontairement).
+        after = os.stat(src)
+        entries[src] = {"size": after.st_size, "mtime": int(after.st_mtime),
+                        "written": {key: fields.get(key, "") for key in written},
+                        "was": previous, "cover": bool(cover),
+                        "cover_sha": (hashlib.sha256(cover).hexdigest()
+                                      if cover else ""),
+                        "at": int(time.time())}
+        tagged += 1
+        covers += bool(cover)
+        log(f"  {rel} : " + (", ".join(sorted(written)) or "rien")
+            + (" + pochette" if cover else ""))
+        if tagged % 50 == 0:
+            _save_json_atomic(journal_path, {"version": 1, "entries": entries})
+    if not dry:
+        _save_json_atomic(journal_path, {"version": 1, "entries": entries})
+    log(f"\nTag-sources : {tagged} original(aux) complété(s) dont {covers} "
+        f"pochette(s), {skipped} déjà fait(s), {failed} échec(s)"
+        + (" (simulation : rien écrit)" if dry else ""))
+    return {"report": {"version": 1, "command": "tag-sources",
+                       "source": src_root, "output": out_root,
+                       "elapsed_s": round(time.monotonic() - t_start, 1),
+                       "summary": {"pairs": len(pairs), "tagged": tagged,
+                                   "covers": covers, "skipped": skipped,
+                                   "failed": failed, "dry_run": dry},
+                       "failures": failures}}
+
+
+def _revert_source_tags(src_root: str, out_root: str, pairs: list, entries: dict,
+                        journal_path: str, t_start: float) -> dict:
+    """`--revert` : remet les balises d'avant, telles que le journal les a."""
+    log(f"\nRetour en arrière : {len(entries)} original(aux) dans le journal")
+    restored = failed = 0
+    failures: list = []
+    for src, _copy in pairs:
+        entry = entries.get(src)
+        if not isinstance(entry, dict):
+            continue
+        try:
+            _revert_one_source(src, entry)
+        except (RuntimeError, MutagenError, OSError) as e:
+            failed += 1
+            rel = os.path.relpath(src, src_root)
+            failures.append({"source": rel, "stage": "tag_source",
+                             "reason": str(e)})
+            log(f"  échec : {rel} — {e}")
+            continue
+        entries.pop(src, None)
+        restored += 1
+        log(f"  {os.path.relpath(src, src_root)} : remis")
+    _save_json_atomic(journal_path, {"version": 1, "entries": entries})
+    log(f"\nTag-sources --revert : {restored} original(aux) remis, "
+        f"{failed} échec(s)")
+    return {"report": {"version": 1, "command": "tag-sources",
+                       "source": src_root, "output": out_root,
+                       "elapsed_s": round(time.monotonic() - t_start, 1),
+                       "summary": {"reverted": restored, "failed": failed},
+                       "failures": failures}}
+
+
+def sanitize_name_part(text: str, limit: int = 80) -> str:
+    """Fragment de nom sûr sur Linux, Windows et Android."""
+    text = unicodedata.normalize("NFC", str(text or ""))
+    text = text.translate({ord(ch): "_" for ch in _NAME_UNSAFE})
+    text = "".join(ch for ch in text if ord(ch) >= 32)
+    text = " ".join(text.split())
+    return text.strip(" .")[:limit].strip(" .")
+
+
+def rename_values(tags: dict) -> dict:
+    """Valeurs du gabarit de nom, depuis les balises de la copie."""
+    track = _track_number(tags.get("tracknumber") or "")
+    disc = _track_number(tags.get("discnumber") or "")
+    return {"track": int(track) if track.isdigit() else 0,
+            "disc": int(disc) if disc.isdigit() else 0,
+            "artist": sanitize_name_part(tags.get("artist")),
+            "title": sanitize_name_part(tags.get("title")),
+            "album": sanitize_name_part(tags.get("album")),
+            "year": sanitize_name_part(tags.get("date"))}
+
+
+def rename_stem(tags: dict, pattern: str) -> str:
+    """Nom sans extension ; "" si l'artiste ou le titre manque : on ne renomme
+    jamais un fichier sur un nom vide."""
+    values = rename_values(tags)
+    if not values["artist"] or not values["title"]:
+        return ""
+    try:
+        stem = pattern.format(**values)
+    except (KeyError, IndexError, ValueError):
+        return ""
+    stem = sanitize_name_part(stem, limit=160)
+    return stem if stem.strip(" -_.") else ""
+
+
+def remap_tags_csv_paths(out_root: str, mapping: dict) -> int:
+    """Réécrit la colonne `chemin` du tableau (ancien → nouveau).
+
+    Aucune copie n'est relue : la taille et la date n'ont pas changé, seules
+    les valeurs déjà écrites sont déplacées.
+    """
+    path = os.path.join(out_root, TAGS_CSV_NAME)
+    rows = load_tags_csv(path)
+    if not rows or not mapping:
+        return 0
+    moved = 0
+    out = []
+    for old_path, row in rows.items():
+        new_path = mapping.get(old_path)
+        if new_path:
+            row = [new_path] + list(row[1:])
+            moved += 1
+        out.append(row)
+    out.sort(key=lambda row: row[0])
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f, delimiter=";", lineterminator="\r\n")
+            writer.writerow(TAGS_CSV_COLUMNS)
+            writer.writerows(out)
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"(tags.csv non réécrit : {e})")
+        return 0
+    return moved
+
+
+def resume_rename_journal(path: str) -> int:
+    """Termine les renommages d'un plan interrompu (`.rvtmp` → nom final)."""
+    journal = _load_json(path, {})
+    plan = journal.get("plan") if isinstance(journal.get("plan"), list) else []
+    done = 0
+    for item in plan:
+        old, new = (item or {}).get("old"), (item or {}).get("new")
+        if not (isinstance(old, str) and isinstance(new, str)):
+            continue
+        tmp = old + RENAME_TMP_SUFFIX
+        if not os.path.exists(old) and os.path.exists(tmp):
+            try:
+                os.rename(tmp, new)
+                done += 1
+            except OSError as e:
+                log(f"  reprise impossible ({os.path.basename(tmp)}) : {e}")
+    if done:
+        log(f"Rename : {done} fichier(s) d'un passage interrompu terminé(s)")
+    return done
+
+
+def _cue_rewrite(path: str, old_name: str, new_name: str) -> None:
+    """Un `.cue` cite son fichier audio : la ligne `FILE` suit le renommage."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            text = f.read()
+    except OSError:
+        return
+    if old_name not in text:
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8",
+                  errors="surrogateescape") as f:
+            f.write(text.replace(old_name, new_name))
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"(cue non réécrit : {e})")
+
+
+def cmd_rename_files(args) -> dict:
+    """Renomme chaque original et sa copie sur le même modèle.
+
+    Même nom des deux côtés (`03-Artiste-Titre.flac` / `.ogg`) : la garde
+    « destination déjà présente » reconnaît toujours la copie de sa source.
+    Les noms viennent des balises de la COPIE (valeurs définitives). Le
+    manifeste, les caches et `tags.csv` suivent dans le même passage : la
+    taille et la date ne changent pas, donc rien n'est réidentifié. Un plan
+    est écrit avant le premier `rename` ; un arrêt laisse une reprise.
+    """
+    if not args.output:
+        sys.exit("rename-files : précisez le dossier de sortie avec -o/--output")
+    src_root = os.path.abspath(args.source)
+    out_root = os.path.abspath(args.output)
+    if not os.path.isdir(src_root) or not os.path.isdir(out_root):
+        sys.exit(f"rename-files : dossier introuvable ({src_root} ou {out_root})")
+    guard_paths(src_root, out_root)
+    pattern = getattr(args, "pattern", "") or DEFAULT_RENAME_PATTERN
+    try:
+        pattern.format(track=0, disc=0, artist="a", title="t", album="",
+                       year="")
+    except (KeyError, IndexError, ValueError) as e:
+        sys.exit(f"rename-files : gabarit invalide ({e}) — champs possibles : "
+                 + ", ".join(RENAME_FIELDS))
+    t_start = time.monotonic()
+    journal_path = os.path.join(out_root, RENAME_JOURNAL)
+    if not getattr(args, "dry_run", False):
+        resume_rename_journal(journal_path)
+    manifest = _load_json(os.path.join(out_root, MANIFEST_NAME), {})
+    pairs = _source_pair_list(src_root, out_root, manifest)
+    if getattr(args, "limit", None):
+        pairs = pairs[:int(args.limit)]
+    if not pairs:
+        log("Rename : aucun couple original/copie dans le manifeste, rien à faire")
+        return {"report": {"version": 1, "command": "rename-files",
+                           "source": src_root, "output": out_root,
+                           "elapsed_s": 0.0,
+                           "summary": {"pairs": 0, "renamed": 0}}}
+
+    # Noms déjà pris par un fichier qu'on ne renomme pas (les nôtres libèrent
+    # leur place : tout passe par un nom temporaire avant le nom final).
+    leaving = {(os.path.relpath(os.path.dirname(path), root),
+                os.path.basename(path).casefold())
+               for root, path in [(src_root, s) for s, _c in pairs]
+               + [(out_root, c) for _s, c in pairs]}
+    folder_names: dict = {}
+
+    def taken(rel_dir: str, name: str) -> bool:
+        for root in (src_root, out_root):
+            key = (root, rel_dir)
+            if key not in folder_names:
+                try:
+                    folder_names[key] = {item.casefold() for item in
+                                         os.listdir(os.path.join(root, rel_dir))}
+                except OSError:
+                    folder_names[key] = set()
+            if name.casefold() in folder_names[key]:
+                return True
+        return False
+
+    plan: list = []
+    reserved: set = set()
+    skipped = 0
+    # Une ligne de progression de temps en temps : lire 9 000 pochettes de
+    # copies prend des minutes, et sans compteur la commande semble figée.
+    # Le format « [i/total] » alimente la barre de la GUI.
+    total_pairs = len(pairs)
+    step = max(1, total_pairs // 200)
+    for index, (src, copy) in enumerate(pairs, 1):
+        if index % step == 0 or index == total_pairs:
+            log(f"  [{index}/{total_pairs}] analyse : "
+                f"{os.path.relpath(src, src_root)}")
+        stem = rename_stem(read_copy_tags(copy), pattern)
+        if not stem:
+            skipped += 1
+            continue
+        rel_dir = os.path.relpath(os.path.dirname(src), src_root)
+        candidate, number = stem, 2
+        while (rel_dir, candidate.casefold()) in reserved or \
+                (taken(rel_dir, candidate) and
+                 (rel_dir, candidate.casefold()) not in leaving):
+            candidate = f"{stem} ({number})"
+            number += 1
+        reserved.add((rel_dir, candidate.casefold()))
+        for root, path, ext in ((src_root, src, os.path.splitext(src)[1]),
+                                (out_root, copy, os.path.splitext(copy)[1])):
+            new_path = os.path.join(os.path.dirname(path), candidate + ext)
+            if path != new_path:
+                plan.append({"kind": "audio", "old": path, "new": new_path})
+        for root, path in ((src_root, src), (out_root, copy)):
+            side_stem = os.path.splitext(path)[0]
+            for ext in RENAME_SIDECARS:
+                side = side_stem + ext
+                if not os.path.isfile(side):
+                    continue
+                plan.append({"kind": "sidecar", "old": side,
+                             "new": os.path.join(os.path.dirname(path),
+                                                 candidate + ext),
+                             "cue": os.path.basename(path),
+                             "cue_new": candidate
+                                       + os.path.splitext(path)[1]})
+    tsv = os.path.join(out_root, RENAME_PLAN_TSV)
+    try:
+        with open(tsv, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+            writer.writerow(["ancien", "nouveau"])
+            for item in plan:
+                writer.writerow([item["old"], item["new"]])
+    except OSError as e:
+        log(f"(plan non écrit : {e})")
+    log(f"\nRename : {len(plan)} fichier(s) à renommer, {skipped} gardé(s) "
+        f"(artiste ou titre manquant)")
+    if getattr(args, "dry_run", False):
+        for item in plan[:50]:
+            root = (out_root if item["old"].startswith(out_root + os.sep)
+                    else src_root)
+            log(f"  (dry-run) {os.path.relpath(item['old'], root)} → "
+                f"{os.path.basename(item['new'])}")
+        if len(plan) > 50:
+            log(f"  … {len(plan) - 50} autre(s) (voir {RENAME_PLAN_TSV})")
+        log(f"  plan complet : {tsv}")
+        return {"report": {"version": 1, "command": "rename-files",
+                           "source": src_root, "output": out_root,
+                           "elapsed_s": round(time.monotonic() - t_start, 1),
+                           "summary": {"pairs": len(pairs),
+                                       "planned": len(plan),
+                                       "skipped": skipped,
+                                       "dry_run": True},
+                           "plan": plan}}
+    if not plan:
+        log("Rename : tous les noms suivent déjà le modèle, rien à faire")
+        return {"report": {"version": 1, "command": "rename-files",
+                           "source": src_root, "output": out_root,
+                           "elapsed_s": round(time.monotonic() - t_start, 1),
+                           "summary": {"pairs": len(pairs), "renamed": 0}}}
+
+    _save_json_atomic(journal_path, {"version": 1, "at": int(time.time()),
+                                     "plan": [{"old": item["old"],
+                                               "new": item["new"],
+                                               "kind": item["kind"]}
+                                              for item in plan]})
+    failures: list = []
+    # Phase 1 : chaque fichier quitte son ancien nom (échanges et casse).
+    for item in plan:
+        try:
+            if os.path.exists(item["old"]):
+                os.rename(item["old"], item["old"] + RENAME_TMP_SUFFIX)
+        except OSError as e:
+            failures.append({"source": item["old"], "stage": "rename",
+                             "reason": str(e)})
+    # Phase 2 : vers le nom définitif.
+    renamed = 0
+    for item in plan:
+        tmp = item["old"] + RENAME_TMP_SUFFIX
+        if not os.path.exists(tmp):
+            continue
+        try:
+            os.rename(tmp, item["new"])
+        except OSError as e:
+            failures.append({"source": item["old"], "stage": "rename",
+                             "reason": str(e)})
+            continue
+        renamed += 1
+        if item["kind"] == "sidecar" and item["old"].endswith(".cue"):
+            _cue_rewrite(item["new"], item["cue"], item["cue_new"])
+
+    # Manifeste, caches et tableau suivent les nouveaux chemins.
+    renames = {item["old"]: item["new"] for item in plan
+               if item["kind"] == "audio" and os.path.exists(item["new"])}
+    new_manifest = {}
+    for rel_src, rel_out in manifest.items():
+        if not isinstance(rel_out, str):
+            continue
+        src_path = renames.get(os.path.join(src_root, rel_src),
+                               os.path.join(src_root, rel_src))
+        out_path = renames.get(os.path.join(out_root, rel_out),
+                               os.path.join(out_root, rel_out))
+        new_manifest[os.path.relpath(src_path, src_root)] = \
+            os.path.relpath(out_path, out_root)
+    try:
+        write_manifest_atomic(os.path.join(out_root, MANIFEST_NAME),
+                              new_manifest)
+    except OSError as e:
+        log(f"(manifeste non écrit : {e})")
+    lookup = LookupCache(os.path.join(out_root, LOOKUP_CACHE_NAME))
+    rg_cache = RgCache(os.path.join(out_root, RG_CACHE_NAME))
+    index = TaggedIndex(os.path.join(out_root, TAGGED_INDEX_NAME))
+    for old_path, new_path in renames.items():
+        lookup.remap_path(old_path, new_path)
+        rg_cache.remap_path(old_path, new_path)
+        index.remap_path(old_path, new_path)
+    lookup.save()
+    rg_cache.save()
+    index.save()
+    moved_rows = remap_tags_csv_paths(
+        out_root, {old: new for old, new in renames.items()
+                   if old.startswith(out_root + os.sep)})
+    if not failures:
+        try:
+            os.remove(journal_path)
+        except OSError:
+            pass
+    log(f"\nRename : {renamed} fichier(s) renommé(s), {len(failures)} échec(s), "
+        f"{moved_rows} ligne(s) de {TAGS_CSV_NAME} suivie(s)"
+        + ("" if not failures else f" — reprise : relancer la commande"))
+    return {"report": {"version": 1, "command": "rename-files",
+                       "source": src_root, "output": out_root,
+                       "elapsed_s": round(time.monotonic() - t_start, 1),
+                       "summary": {"pairs": len(pairs), "planned": len(plan),
+                                   "renamed": renamed,
+                                   "skipped": skipped,
+                                   "csv_rows": moved_rows,
+                                   "failed": len(failures)},
+                       "failures": failures}}
+
+
 def main():
     ap = argparse.ArgumentParser(description="SimplyConvert — companion PC de SimplyPlay")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -3803,6 +4858,38 @@ def main():
     p.add_argument("--dry-run", action="store_true",
                    help="lister les copies douteuses sans rien écrire")
 
+    p = sub.add_parser("tag-sources",
+                       help="recopier sur les originaux les balises que la "
+                            "copie porte en plus")
+    p.add_argument("source", help="dossier musical d'origine")
+    p.add_argument("-o", "--output", help="dossier de sortie (copies)")
+    p.add_argument("--report", metavar="FICHIER", help="rapport JSON")
+    p.add_argument("--dry-run", action="store_true",
+                   help="lister les originaux à compléter sans rien écrire")
+    p.add_argument("--overwrite", action="store_true",
+                   help="remplacer aussi une valeur déjà présente mais "
+                        "différente sur l'original")
+    p.add_argument("--revert", action="store_true",
+                   help="remettre les balises d'avant l'écriture (journal)")
+    p.add_argument("--limit", type=int, metavar="N",
+                   help="ne traiter que les N premiers couples")
+
+    p = sub.add_parser("rename-files",
+                       help="renommer chaque original et sa copie sur le "
+                            "même modèle")
+    p.add_argument("source", help="dossier musical d'origine")
+    p.add_argument("-o", "--output", help="dossier de sortie (copies)")
+    p.add_argument("--report", metavar="FICHIER", help="rapport JSON")
+    p.add_argument("--pattern", default=DEFAULT_RENAME_PATTERN,
+                   metavar="GABARIT",
+                   help="gabarit du nom (défaut : "
+                        f"{DEFAULT_RENAME_PATTERN!r} ; champs : "
+                        + ", ".join(RENAME_FIELDS) + ")")
+    p.add_argument("--dry-run", action="store_true",
+                   help="écrire le plan sans renommer")
+    p.add_argument("--limit", type=int, metavar="N",
+                   help="ne traiter que les N premiers couples")
+
     p = sub.add_parser("identify", help="identifier et taguer les copies compressées")
     add_common(p)
     p.add_argument("--jobs", type=int, default=default_identify_jobs(), metavar="N",
@@ -3844,6 +4931,10 @@ def main():
         res = cmd_prune(args) or {}
     elif args.cmd == "repair":
         res = cmd_repair(args) or {}
+    elif args.cmd == "tag-sources":
+        res = cmd_tag_sources(args) or {}
+    elif args.cmd == "rename-files":
+        res = cmd_rename_files(args) or {}
     elif args.cmd == "compressidentify":
         res = cmd_compress(args) or {}
         identified = cmd_identify(args, compress_result=res) or {}

@@ -8,6 +8,7 @@ les valeurs par défaut et le suivi du dossier de sortie.
     python -m pytest -q tests/test_units.py
 """
 
+import csv
 import json
 import os
 import queue
@@ -21,6 +22,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import simplyconvert as sc          # noqa: E402
+from mutagen.id3 import APIC, TRCK  # noqa: E402
 
 try:                                # tkinter n'est pas garanti partout
     import simplyconvert_gui as gui  # noqa: E402
@@ -1152,6 +1154,16 @@ def test_gui_prune_helpers_and_metadata_retry_args(tmp_path, monkeypatch):
 
     assert "--delete" in gui.prune_command("s", "o", "r.json", delete=True)
     assert "--delete" not in gui.prune_command("s", "o", "r.json")
+    # Le bouton TAGGUER LES ORIGINAUX lance `tag-sources` : pas d'options de
+    # conversion, et la simulation n'ajoute que --dry-run.
+    tag_cmd = gui.tag_sources_command("s", "o", "r.json", dry_run=True)
+    assert tag_cmd[3] == "tag-sources"
+    assert tag_cmd[4] == "s"
+    assert tag_cmd[tag_cmd.index("-o") + 1] == "o"
+    assert "--dry-run" in tag_cmd
+    assert "--bitrate" not in tag_cmd
+    assert "--dry-run" not in gui.tag_sources_command("s", "o")
+
     assert gui.metadata_retry_args("r.json", []) == []
     assert gui.metadata_retry_args("r.json", [{"output": "x.ogg"}]) == \
         ["--retry-report", "r.json"]
@@ -1678,6 +1690,7 @@ def test_second_identify_does_not_open_the_copies(tmp_path, monkeypatch,
                                            ""))
     first = _identify(src, out, tmp_path / "id.json", monkeypatch, "--jobs", "1")
     assert first["summary"]["tagged"] == 2
+    assert (out / sc.TAGS_CSV_NAME).exists()      # tableau réécrit après le passage
     capsys.readouterr()
 
     real = sc.MutagenFile
@@ -1977,6 +1990,259 @@ def test_manual_tagging_of_a_cache_purged_copy_keeps_the_index_artist(tmp_path):
     entry = cache.get(copy)
     assert entry["artist"] == "Adele" and entry["genre"] == "soul"
     assert entry["pending"] == ["year"]
+
+
+def test_tags_csv_has_one_row_per_copy_and_its_tags(tmp_path):
+    """Le tableau porte le cache (toutes les balises) et l'index (le reste)."""
+    out = tmp_path / "Musique_ogg"
+    out.mkdir()
+    _wav(out / "a.ogg", seconds=0.4, rate=44100)
+    copy = str(out / "a.ogg")
+    orphan = out / "b.ogg"
+    orphan.write_bytes(b"x" * 10)
+
+    cache = sc.LookupCache(str(tmp_path / "cache.json"))
+    cache.put(copy, {"artist": "Adele", "title": "Hello", "album": "25",
+                     "year": "2015", "genre": "", "pending": ["genre"]})
+    index = sc.TaggedIndex(str(tmp_path / "index.json"))
+    index.mark(str(orphan), ["genre"], "Zaz")
+
+    path = sc.write_tags_csv(str(out), cache, index)
+    assert path == os.path.join(str(out), sc.TAGS_CSV_NAME)
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f, delimiter=";"))
+    assert rows[0] == list(sc.TAGS_CSV_COLUMNS)
+    assert [row[0] for row in rows[1:]] == [copy, str(orphan)]
+    assert _cell(rows[1], "artiste") == "Adele"
+    assert _cell(rows[1], "titre") == "Hello"
+    assert _cell(rows[1], "album") == "25"
+    assert _cell(rows[1], "annee") == "2015"
+    assert _cell(rows[1], "genre") == ""
+    assert _cell(rows[1], "pending") == "genre"
+    assert _cell(rows[1], "piste") == ""      # la copie n'en porte pas
+    assert _cell(rows[2], "artiste") == "Zaz"   # suivi par l'index seul
+    assert _cell(rows[2], "pending") == "genre"
+    assert _cell(rows[2], "titre") == ""
+
+
+def _cell(row, name):
+    """Une case du tableau, par nom de colonne."""
+    return row[list(sc.TAGS_CSV_COLUMNS).index(name)]
+
+
+def test_tags_csv_puts_unknown_tags_in_the_autres_column():
+    """Toute balise sans colonne reste dans `autres` ; les images sont exclues."""
+    tags = {"artist": ["Adele"], "musicbrainz_trackid": ["abc"],
+            "explicit": ["1"], "metadata_block_picture": ["AAAA"]}
+    text = sc._other_tags(tags)
+    assert "musicbrainz_trackid=abc" in text
+    assert "explicit=1" in text
+    assert "metadata_block_picture" not in text
+    assert "artist=" not in text
+
+
+def test_tags_csv_keeps_known_rows_and_rereads_only_on_request(tmp_path,
+                                                               monkeypatch):
+    """Un fichier déjà décrit n'est pas relu ; `reread` force sa relecture."""
+    out = tmp_path / "Musique_ogg"
+    out.mkdir()
+    _wav(out / "a.wav", seconds=0.4, rate=44100)
+    os.rename(str(out / "a.wav"), str(out / "a.ogg"))
+    copy = str(out / "a.ogg")
+    audio = sc.MutagenFile(copy, easy=True)
+    sc.write_fields(audio, {"artist": "Adele", "title": "Hello"})
+    audio.save()
+
+    manifest = {"a.wav": "a.ogg"}       # la copie n'est ni au cache ni à l'index
+    path = sc.write_tags_csv(str(out), manifest=manifest)
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        first = list(csv.reader(f, delimiter=";"))[1]
+    assert first[0] == copy
+    assert _cell(first, "artiste") == "Adele"
+    assert _cell(first, "titre") == "Hello"
+
+    # Le disque dirait « Zaz » : une copie déjà décrite n'est pas relue.
+    monkeypatch.setattr(sc, "read_copy_tags",
+                        lambda path: {"artist": "Zaz", "title": "Hello",
+                                      "album": "", "tracknumber": "3",
+                                      "date": "", "genre": "",
+                                      "autres": "explicit=1"})
+    sc.write_tags_csv(str(out), manifest=manifest)
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        assert list(csv.reader(f, delimiter=";"))[1][1] == "Adele"
+    sc.write_tags_csv(str(out), manifest=manifest, reread=[copy])
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        row = list(csv.reader(f, delimiter=";"))[1]
+    assert _cell(row, "artiste") == "Zaz"     # relue sur le disque
+    assert _cell(row, "piste") == "3"
+    assert _cell(row, "autres") == "explicit=1"
+    assert sc._track_number("03/12") == "3"
+    assert sc._track_number("") == ""
+
+
+def _ns(**kwargs):
+    """Espace de noms minimal pour appeler une commande sans argparse."""
+    import types
+    return types.SimpleNamespace(**kwargs)
+
+
+def _pair_with_copy(tmp_path, copy_tags, cover=b"", src_tags=None):
+    """Un original et sa copie, reliés par le manifeste ; renvoie les chemins."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "a.wav", seconds=0.4, rate=44100)
+    _wav(out / "a.wav", seconds=0.4, rate=44100)
+    source, copy = str(src / "a.wav"), str(out / "a.wav")
+    for path, fields in ((source, src_tags), (copy, copy_tags)):
+        if not fields:
+            continue
+        audio = sc.MutagenFile(path, easy=True)
+        sc.write_fields(audio, fields)
+        audio.save()
+    if cover:
+        audio = sc.MutagenFile(copy)
+        audio.tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="",
+                            data=cover))
+        audio.save()
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"a.wav": "a.wav"}, f)
+    return source, copy, src, out
+
+
+def test_tag_sources_fills_the_gaps_and_keeps_the_dates(tmp_path):
+    """Une valeur absente sur l'original est reprise de la copie, les dates
+    d'origine restent (sinon --only-newer reconvertirait tout)."""
+    source, _copy, src, out = _pair_with_copy(
+        tmp_path, {"artist": "Adele", "title": "Hello", "date": "2015",
+                   "genre": "Soul"},
+        src_tags={"artist": "Adele", "title": "Hello"})
+    before = os.stat(source).st_mtime
+
+    result = sc.cmd_tag_sources(_ns(source=str(src), output=str(out),
+                                    dry_run=False, overwrite=False,
+                                    revert=False, limit=None))
+    assert result["report"]["summary"]["tagged"] == 1
+    tags = sc.read_copy_tags(source)
+    assert (tags["date"], tags["genre"]) == ("2015", "Soul")
+    assert tags["artist"] == "Adele"        # valeur présente : laissée telle
+    assert os.stat(source).st_mtime == before
+    assert (out / sc.SOURCE_TAG_JOURNAL).exists()
+    # Deuxième passage : rien à faire, le journal évite une relecture.
+    again = sc.cmd_tag_sources(_ns(source=str(src), output=str(out),
+                                   dry_run=False, overwrite=False,
+                                   revert=False, limit=None))
+    assert again["report"]["summary"]["skipped"] == 1
+
+
+def test_tag_sources_brings_the_cover_when_the_original_has_none(tmp_path):
+    """Pas de pochette sur l'original : celle de la copie y va."""
+    cover = b"\xff\xd8\xff\xd9"
+    source, _copy, src, out = _pair_with_copy(
+        tmp_path, {"artist": "Adele", "title": "Hello"}, cover=cover,
+        src_tags={"artist": "Adele", "title": "Hello"})
+    assert not sc._source_picture(source)
+
+    sc.cmd_tag_sources(_ns(source=str(src), output=str(out), dry_run=False,
+                           overwrite=False, revert=False, limit=None))
+    assert sc._source_picture(source) == cover
+
+
+def test_tag_sources_dry_run_writes_nothing(tmp_path):
+    source, _copy, src, out = _pair_with_copy(
+        tmp_path, {"artist": "Adele", "title": "Hello", "date": "2015"},
+        src_tags={"artist": "Adele", "title": "Hello"})
+    with open(source, "rb") as f:
+        before = f.read()
+
+    result = sc.cmd_tag_sources(_ns(source=str(src), output=str(out),
+                                    dry_run=True, overwrite=False,
+                                    revert=False, limit=None))
+    assert result["report"]["summary"]["tagged"] == 1
+    with open(source, "rb") as f:
+        assert f.read() == before
+    assert not (out / sc.SOURCE_TAG_JOURNAL).exists()
+
+    fields, _previous = sc.source_tag_plan({}, {"genre": "Inconnu",
+                                                "title": "T"})
+    assert fields == {"title": "T"}       # genre placeholder jamais écrit
+
+
+def test_rename_stem_cleans_the_name_and_refuses_an_empty_one():
+    assert sc.rename_stem({"artist": "AC/DC", "title": "A:B?"},
+                           sc.DEFAULT_RENAME_PATTERN) == "00-AC_DC-A_B_"
+    assert sc.rename_stem({"artist": "", "title": "T"},
+                           "{artist}-{title}") == ""
+    assert sc.rename_stem({"artist": "A", "title": "T", "tracknumber": "12"},
+                           "{track}-{artist}-{title}") == "12-A-T"
+
+
+def test_rename_files_renames_both_trees_and_follows_the_caches(tmp_path):
+    """Original et copie prennent le même nom ; manifeste, index et tableau
+    suivent, sans réidentification (taille et date inchangées)."""
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "x.wav", seconds=0.4, rate=44100)
+    _wav(out / "y.ogg", seconds=0.4, rate=44100)
+    copy = str(out / "y.ogg")
+    audio = sc.MutagenFile(copy, easy=True)
+    sc.write_fields(audio, {"artist": "Adele", "title": "Hello",
+                            "date": "2015"})
+    audio.save()
+    audio = sc.MutagenFile(copy)
+    audio.tags.add(TRCK(encoding=3, text=["3/12"]))
+    audio.save()
+    (src / "x.lrc").write_text("paroles", encoding="utf-8")
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"x.wav": "y.ogg"}, f)
+    index = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+    index.mark(copy, [], "Adele")
+    index.save()
+    sc.write_tags_csv(str(out), None, index)
+
+    result = sc.cmd_rename_files(_ns(source=str(src), output=str(out),
+                                     pattern=sc.DEFAULT_RENAME_PATTERN,
+                                     dry_run=False, limit=None))
+    assert result["report"]["summary"]["failed"] == 0
+    new_src, new_copy = src / "03-Adele-Hello.wav", out / "03-Adele-Hello.ogg"
+    assert new_src.exists() and new_copy.exists()
+    assert not (src / "x.wav").exists() and not (out / "y.ogg").exists()
+    assert (src / "03-Adele-Hello.lrc").exists()
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), encoding="utf-8") as f:
+        assert json.load(f) == {"03-Adele-Hello.wav": "03-Adele-Hello.ogg"}
+    fresh = sc.TaggedIndex(os.path.join(str(out), sc.TAGGED_INDEX_NAME))
+    assert fresh.state(str(new_copy)) is not None
+    with open(os.path.join(str(out), sc.TAGS_CSV_NAME), encoding="utf-8-sig",
+              newline="") as f:
+        rows = list(csv.reader(f, delimiter=";"))
+    assert rows[1][0] == str(new_copy)
+
+
+def test_rename_files_dry_run_plans_without_moving(tmp_path):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    _wav(src / "x.wav", seconds=0.4, rate=44100)
+    _wav(out / "y.ogg", seconds=0.4, rate=44100)
+    audio = sc.MutagenFile(str(out / "y.ogg"), easy=True)
+    sc.write_fields(audio, {"artist": "Adele", "title": "Hello"})
+    audio.save()
+    with open(os.path.join(str(out), sc.MANIFEST_NAME), "w",
+              encoding="utf-8") as f:
+        json.dump({"x.wav": "y.ogg"}, f)
+
+    result = sc.cmd_rename_files(_ns(source=str(src), output=str(out),
+                                     pattern=sc.DEFAULT_RENAME_PATTERN,
+                                     dry_run=True, limit=None))
+    assert result["report"]["summary"]["planned"] == 2
+    assert (src / "x.wav").exists() and (out / "y.ogg").exists()
+    assert (out / sc.RENAME_PLAN_TSV).exists()
 
 
 def test_manual_tagging_writes_the_field_and_updates_the_caches(tmp_path,

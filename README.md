@@ -4,8 +4,9 @@
 
 Applies the same compression (Ogg/Opus with ReplayGain) and online
 identification (AcoustID/MusicBrainz) engines as the Android app to a PC
-music folder. **Originals are never touched**; results land in a separate
-output tree.
+music folder. **Originals are never touched**, except by the explicit
+`tag-sources` action (button **TAGGUER LES ORIGINAUX**, with confirmation);
+results land in a separate output tree.
 
 ## Install
 
@@ -64,6 +65,13 @@ bouton les relance comme les autres.
   application écrit la balise sur les copies concernées, met à jour le cache
   d'identification et l'index, et l'année saisie reste dans le champ comme
   défaut des saisies suivantes. Seules les copies sont modifiées.
+- **TAGGUER LES ORIGINAUX** complète les originaux avec les balises que leurs
+  copies portent en plus (`tag-sources`). C'est la seule action qui écrit dans
+  la bibliothèque source, donc elle demande confirmation : seuls les champs
+  vides sont remplis, une pochette n'est ajoutée que si l'original n'en a pas,
+  et les dates ne changent pas (rien à reconvertir). Le journal
+  `.simplyconvert_source_tags.json` permet de revenir en arrière ; en mode
+  simulation, le bouton ne fait que lister les fichiers à compléter.
 - Le journal est borné à 15 000 lignes, avec un menu (clic droit) pour le
   copier ou l'enregistrer ; une ligne `⏳ fichier · 12 s` indique en permanence
   le fichier en cours, sans ajouter de lignes au journal pendant un long
@@ -103,6 +111,23 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   la copie, pour qu'un `identify` la reprenne avec le garde-fou. `--dry-run`
   liste les copies douteuses sans rien écrire ; sinon seules les copies sont
   modifiées.
+- `tag-sources` — recopie sur les **originaux** les balises que leur copie
+  porte en plus (artiste, album, année, genre, piste, isrc, label…), et la
+  pochette de la copie quand l'original n'en a pas. Une valeur déjà présente
+  n'est jamais remplacée (`--overwrite` le fait exprès) ; le genre placeholder
+  et ReplayGain ne sont jamais écrits. Chaque fichier passe par une copie
+  temporaire contrôlée puis `os.replace`, et sa date d'origine est rendue :
+  `--only-newer` ne reconvertit donc rien. Journal
+  `.simplyconvert_source_tags.json` (reprise, et `--revert` remet les balises
+  d'avant) ; `--dry-run` liste, `--limit N` s'arrête après N couples.
+- `rename-files` — renomme chaque original et sa copie sur le même modèle
+  (`{track:02d}-{artist}-{title}` ; `--pattern` pour changer). Les noms
+  viennent des balises de la copie ; un artiste ou un titre manquant laisse le
+  fichier tel quel, et deux homonymes prennent ` (2)`. Les `.lrc` suivent, et
+  la ligne `FILE` des `.cue` est réécrite. Manifeste, caches et `tags.csv`
+  suivent dans le même passage (taille et date inchangées : rien n'est
+  réidentifié). Le plan est écrit avant le premier `rename` : `--dry-run` le
+  liste dans `rename_plan.tsv`, et un arrêt se reprend en relançant.
 - `compressidentify` — both in one pass
 - `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
   laissé libre à la machine).
@@ -118,6 +143,19 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
   versionnés, fusionnés entre exécutions simultanées ; un fichier illisible
   est conservé en `.bad` au lieu d'être vidé en silence, et les identifications
   de plus de 30 jours sont oubliées.
+- `tags.csv` — tableau de contrôle dans le dossier de sortie : une ligne par
+  copie et toutes ses balises : chemin, artiste, albumartiste, titre,
+  album, piste, pistes_totales, disque, disques_totaux, année, genre,
+  compositeur, commentaire, paroles, bpm, isrc, label, catalognumero,
+  codebarre, copyright, les quatre gains ReplayGain, `pending` (champs
+  encore manquants) et `autres` (toute balise sans colonne, en `clé=valeur`
+  séparés par ` | ` ; les images de pochette ne sont pas écrites, ce sont des
+  octets), séparateur `;`, BOM UTF-8 pour Excel et LibreOffice. Réécrit en
+  entier après chaque passage qui change une copie (compression, nettoyage,
+  identification, `repair`, taggage à la main). Les valeurs viennent du cache, de
+  l'index et du fichier (numéro de piste compris) ; un fichier n'est relu que s'il est nouveau dans le tableau
+  (ou réécrit par `repair`), sinon il garde ses valeurs : 6 500 relectures
+  coûteraient ~5 min à chaque passage.
 - `--only-newer` — relance incrémentale : ne traite que les sources plus
   récentes que leur copie. Un simple `stat` par fichier remplace la sonde
   ffprobe et l'analyse ReplayGain, donc une relance sur une grosse
