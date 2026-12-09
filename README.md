@@ -150,6 +150,12 @@ python3 simplyconvert.py compressidentify ~/Musique -o ~/Musique_Ogg
 - `compressidentify` — both in one pass
 - `--jobs N` — encode N fichiers en parallèle (défaut : cœurs − 1, un cœur
   laissé libre à la machine).
+- un seul passage à la fois par dossier de sortie : `<sortie>/.simplyconvert.lock`
+  porte le PID et disparaît à la fin. Un second lancement (GUI laissée ouverte,
+  commande dans un terminal) s'arrête avec un message au lieu de réécrire par
+  dessus le manifeste, `tags.csv` ou le journal de renommage. Un verrou laissé
+  par un processus mort est repris ; `--dry-run` et `prune` sans `--delete` ne
+  prennent pas le verrou.
 - un même morceau présent en plusieurs formats dans un dossier (« Titre.flac »
   + « Titre.mp3 ») n'est converti qu'une fois, depuis la source la plus
   fidèle (FLAC > ALAC > WAV > débit le plus élevé) ; les autres sont sautées
@@ -380,4 +386,10 @@ fonctionne, mais elle est partagée et limitée en débit.
 pip install pytest
 python -m pytest -q tests/test_units.py   # règles pures, ni réseau ni ffmpeg
 python tests/run_ci.py                    # rejoue les étapes du workflow
+make check                                # les deux, sans passer par GitHub
 ```
+
+`make check` enchaîne `make test` (les tests unitaires) et `make ci`
+(`tests/run_ci.py`, qui demande ffmpeg, `fpcalc` et PyYAML). Utile quand la
+CI GitHub n'est pas consultable. `gh run list` la montre quand `gh` est
+installé et connecté.

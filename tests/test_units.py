@@ -2356,6 +2356,53 @@ def test_rename_files_clears_the_journal_of_a_finished_run(tmp_path, capsys):
     assert "journal de reprise effacé" in log_text
 
 
+def test_output_lock_stops_a_second_passage(tmp_path):
+    """Un passage vivant tient le dossier : le second n'écrit rien."""
+    out = tmp_path / "Musique_ogg"
+    out.mkdir()
+    (out / sc.OUTPUT_LOCK_NAME).write_text(
+        json.dumps({"pid": 1, "at": int(time.time())}), encoding="utf-8")
+    lock = sc.OutputLock(str(out))
+    assert lock.acquire() is False
+    assert lock.holder_pid() == 1
+
+
+def test_output_lock_takes_over_a_dead_pid_then_removes_its_file(tmp_path):
+    """Un verrou laissé par un processus mort ne bloque pas la bibliothèque."""
+    out = tmp_path / "Musique_ogg"
+    out.mkdir()
+    lock_path = out / sc.OUTPUT_LOCK_NAME
+    lock_path.write_text(json.dumps({"pid": 10 ** 9, "at": 0}),
+                         encoding="utf-8")
+    lock = sc.OutputLock(str(out))
+    assert lock.acquire() is True
+    with open(lock_path, encoding="utf-8") as f:
+        assert json.load(f)["pid"] == os.getpid()
+    lock.release()
+    assert not lock_path.exists()
+
+
+def test_main_refuses_a_second_passage_and_leaves_no_lock(tmp_path,
+                                                          monkeypatch):
+    src = tmp_path / "Musique"
+    out = tmp_path / "Musique_ogg"
+    src.mkdir()
+    out.mkdir()
+    (out / sc.OUTPUT_LOCK_NAME).write_text(
+        json.dumps({"pid": 1, "at": int(time.time())}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["simplyconvert.py", "rename-files",
+                                      str(src), "-o", str(out)])
+    with pytest.raises(SystemExit) as exc:
+        sc.main()
+    assert "travaille déjà" in str(exc.value)
+    # Le verrou de l'autre passage reste en place.
+    assert (out / sc.OUTPUT_LOCK_NAME).exists()
+
+    (out / sc.OUTPUT_LOCK_NAME).unlink()
+    sc.main()
+    assert not (out / sc.OUTPUT_LOCK_NAME).exists()
+
+
 def test_rename_files_keeps_the_old_name_when_the_new_one_is_refused(
         tmp_path, monkeypatch):
     """Un nom refusé par le système ne laisse pas de `.rvtmp` derrière lui."""

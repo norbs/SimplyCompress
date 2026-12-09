@@ -42,6 +42,7 @@ Requires: ffmpeg/ffprobe, python3-numpy, python3-mutagen, libchromaprint.
 """
 
 import argparse
+import atexit
 import base64
 import csv
 import hashlib
@@ -432,6 +433,119 @@ def write_report(path: str, report: dict) -> None:
         os.replace(tmp, path)
     except OSError as e:
         log(f"(rapport non écrit : {e})")
+
+
+OUTPUT_LOCK_NAME = ".simplyconvert.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    """Le processus existe-t-il encore ? Sert à reprendre un verrou laissé."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) ne sonde pas sur Windows : il tue le processus.
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return code.value == 259          # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True          # dans le doute, ne pas voler le verrou
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError, ValueError):
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+class OutputLock:
+    """Un seul passage à la fois sur un dossier de sortie.
+
+    Deux passages fusionnaient bien leurs caches, mais le manifeste,
+    `tags.csv` et le journal de renommage s'écrasaient : le dernier écrivain
+    gagnait, sans que l'autre le sache. Le fichier porte le PID, donc un
+    verrou laissé par un processus mort (arrêt brutal) est repris au
+    lancement suivant au lieu de bloquer la bibliothèque pour toujours.
+    """
+
+    def __init__(self, out_root: str):
+        self.path = os.path.join(os.path.abspath(out_root), OUTPUT_LOCK_NAME)
+        self.pid = os.getpid()
+        self.held = False
+
+    def _holder(self) -> dict:
+        data = _load_json(self.path, {})
+        return data if isinstance(data, dict) else {}
+
+    def holder_pid(self) -> int:
+        pid = self._holder().get("pid")
+        return pid if isinstance(pid, int) else 0
+
+    def acquire(self) -> bool:
+        """True si le verrou est pris, False si un autre passage le tient."""
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            holder = self.holder_pid()
+            if holder and holder != self.pid and _pid_alive(holder):
+                return False
+            # Verrou mort (ou resté d'un passage du même PID) : on le reprend.
+            try:
+                os.remove(self.path)
+                fd = os.open(self.path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except OSError:
+                return False
+        except OSError:
+            return False          # dossier non inscriptible : on ne bloque pas
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": self.pid, "at": int(time.time())}, f)
+        self.held = True
+        atexit.register(self.release)
+        return True
+
+    def release(self) -> None:
+        """Retire le fichier, s'il est encore le nôtre."""
+        if not self.held:
+            return
+        self.held = False
+        try:
+            if self.holder_pid() in (0, self.pid):
+                os.remove(self.path)
+        except OSError:
+            pass
+
+
+def acquire_output_lock(args) -> "OutputLock | None":
+    """Prend le verrou du dossier de sortie, ou arrête le programme."""
+    out = getattr(args, "output", None)
+    if not out:
+        return None
+    if getattr(args, "dry_run", False):
+        return None          # une simulation ne réécrit rien
+    if args.cmd == "prune" and not getattr(args, "delete", False):
+        return None          # liste seule : rien n'est modifié
+    out_root = os.path.abspath(out)
+    lock = OutputLock(out_root)
+    if lock.acquire():
+        return lock
+    holder = lock.holder_pid()
+    sys.exit(f"Un autre passage travaille déjà sur {out_root}"
+             + (f" (PID {holder})" if holder else "")
+             + f". Attendez sa fin ; s'il a été tué, supprimez {lock.path}.")
 
 
 def _copy_tag_text(tags, *names) -> str:
@@ -5031,6 +5145,9 @@ def main():
     p.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()
+    # Un seul passage par dossier de sortie : manifeste, `tags.csv` et journal
+    # de renommage ne s'écrasent plus entre deux lancements.
+    lock = acquire_output_lock(args)
     res: dict = {}
     if args.cmd == "compress":
         res = cmd_compress(args) or {}
@@ -5062,6 +5179,10 @@ def main():
         report["command"] = args.cmd
         write_report(args.report or os.path.join(report["output"], REPORT_NAME),
                      report)
+    # Le verrou tombe avant le retour : un appelant qui relance `main()` dans le
+    # même processus (tests, GUI) ne se retrouve pas bloqué par lui-même.
+    if lock is not None:
+        lock.release()
 
 
 if __name__ == "__main__":
